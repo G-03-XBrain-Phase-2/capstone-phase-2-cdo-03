@@ -24,7 +24,7 @@ infra/
 ├── modules/
 │   ├── networking/        # Khởi tạo VPC, Subnets, Routing, Security Groups, VPC Endpoints
 │   ├── compute/           # Cấu hình AWS Lambda và ECS Fargate (AI Engine)
-│   ├── data/              # Khởi tạo Amazon DynamoDB (Audit Trail) và S3 CUR Bucket
+│   ├── data/              # Khởi tạo Amazon DynamoDB (Audit Trail, Rollback Cache, Idempotency Cache, Feature Store) và S3 Telemetry Bucket
 │   └── observability/     # Cấu hình CloudWatch Alarms và thiết lập Amazon QuickSight
 ├── environments/
 │   ├── sandbox/           # Root module cấu hình các thông số riêng cho môi trường Sandbox
@@ -62,10 +62,9 @@ Chi tiết các bước trong quy trình:
 |---|---|---|---|
 | **IaC Lint & Format** | `terraform fmt`, `tflint` | Kiểm tra định dạng code Terraform và quét các lỗi cấu hình bảo mật cơ bản. | 100% code đúng chuẩn, không có lỗi cấu hình nghiêm trọng. |
 | **IaC Validation** | `terraform validate` | Kiểm tra tính hợp lệ về mặt cú pháp của code Terraform. | Validate thành công. |
-| **Container Build** | GitHub Actions Runner | Build Docker container image cho AI Engine dựa trên Dockerfile của nhóm AI. | Build thành công không lỗi hệ điều hành. |
-| **Vulnerability Scan** | Trivy | Quét lỗ hổng bảo mật bên trong Docker Image của AI Engine trước khi đẩy lên cloud. | 0 lỗ hổng CRITICAL, tối đa 3 lỗ hổng HIGH (phải có tài liệu mitigation). |
+| **Container Pull & Scan** | GitHub Actions Runner & Trivy | Kéo container image chính thức từ registry của nhóm AI (`200000000012.dkr.ecr.ap-southeast-1.amazonaws.com/tf2/finops-ai-engine`) và quét các lỗ hổng bảo mật. | 0 lỗ hổng CRITICAL, tối đa 3 lỗ hổng HIGH. |
 | **IaC Planning** | `terraform plan` | Tạo bản xem trước (Preview) các tài nguyên sẽ bị thêm, sửa, xóa trên AWS. | Kỹ sư DevOps duyệt thủ công kết quả plan trên PR. |
-| **Push to Registry** | AWS ECR | Đăng nhập và push Docker image đã qua kiểm tra lên AWS ECR bằng quyền assume-role OIDC. | Push thành công, gắn tag theo Git Commit SHA. |
+| **Push to Registry** | AWS ECR | Đăng nhập và push Docker image đã qua kiểm tra lên AWS ECR nội bộ của CDO Platform bằng quyền assume-role OIDC. | Push thành công, gắn tag theo Git Commit SHA. |
 | **Deploy App/Infra** | Terraform & ECS Deploy | Thực thi `terraform apply` tạo hạ tầng và cập nhật định nghĩa tác vụ (Task Definition) trên ECS Fargate. | Thực thi thành công 100%. |
 | **Smoke Test** | Custom Python Script | Gửi request test nhanh tới Lambda Orchestrator và Fargate API để kiểm tra kết nối. | HTTP Status Code trả về 200 OK. |
 
@@ -108,6 +107,7 @@ Thay vào đó, nguyên lý GitOps được áp dụng cho hạ tầng thông qu
     *   **Cách triển khai:** Các tài nguyên của **Amazon QuickSight** (Data Source, Dataset, Analysis, Dashboard) được định nghĩa và quản lý dưới dạng mã thông qua Terraform (sử dụng các tài nguyên `aws_quicksight_data_source`, `aws_quicksight_dataset`, `aws_quicksight_analysis`, và `aws_quicksight_dashboard`).
     *   **Định danh người dùng:** Tích hợp với **AWS IAM** và **AWS IAM Identity Center** (hoặc Active Directory / SAML) để thực hiện liên kết định danh (identity federation), cấp quyền truy cập theo vai trò (Role-based Access Control - RBAC) cho người dùng thuộc bộ phận tài chính (Finance - Reader) và quản trị viên (Admin/Author).
     *   **Đấu nối dữ liệu:** Amazon QuickSight cấu hình IAM Role để kết nối và truy vấn trực tiếp dữ liệu thông qua **Amazon Athena** (để quét dữ liệu hóa đơn CUR lưu trữ trên S3 thông qua Glue Data Catalog) và kết nối với **Amazon DynamoDB** (thông qua Athena Federated Query hoặc pipeline Glue sang S3) để trực quan hóa lịch sử kiểm toán (Audit Trail). Toàn bộ luồng kết nối dữ liệu được mã hóa bảo mật (SSL/TLS) và thực thi trong môi trường nội bộ AWS, không đi qua Internet công cộng.
+    *   **Giao diện thân thiện với bộ phận Tài chính (Finance-Friendly Dashboard):** Dashboard được thiết kế trực quan, loại bỏ các thông tin kỹ thuật thô phức tạp (technical logs dump) để phục vụ trực tiếp cho CFO và bộ phận Tài chính. Người dùng có thể theo dõi biến động chi phí, lọc theo từng Squad/Account, xem danh sách tài nguyên rỗi, và đánh giá hiệu quả tiết kiệm thực tế mà không cần viết các truy vấn SQL hay DynamoDB phức tạp. Các biểu đồ chính bao gồm: Xu hướng chi tiêu hàng ngày, Thống kê lãng phí theo từng đội phát triển (Idle cost by squad), và Báo cáo tổng chi phí được bảo vệ/tiết kiệm (Cost saved metrics).
 
 ---
 

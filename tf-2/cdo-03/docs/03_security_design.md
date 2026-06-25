@@ -120,8 +120,8 @@ Dưới đây là IAM Policy chi tiết gắn kèm với Role này:
                 "s3:PutObject"
             ],
             "Resource": [
-                "arn:aws:s3:::finops-billing-data-cdo03",
-                "arn:aws:s3:::finops-billing-data-cdo03/*"
+                "arn:aws:s3:::company-cdo-200000000012-telemetry",
+                "arn:aws:s3:::company-cdo-200000000012-telemetry/*"
             ]
         },
         {
@@ -132,6 +132,31 @@ Dưới đây là IAM Policy chi tiết gắn kèm với Role này:
                 "dynamodb:GetItem"
             ],
             "Resource": "arn:aws:dynamodb:ap-southeast-1:*:table/finops-audit-trail"
+        },
+        {
+            "Sid": "DynamoDBRollbackCacheWrite",
+            "Effect": "Allow",
+            "Action": [
+                "dynamodb:PutItem",
+                "dynamodb:GetItem"
+            ],
+            "Resource": "arn:aws:dynamodb:ap-southeast-1:*:table/finops-rollback-cache"
+        },
+        {
+            "Sid": "CostExplorerAccess",
+            "Effect": "Allow",
+            "Action": [
+                "ce:GetCostAndUsage"
+            ],
+            "Resource": "*"
+        },
+        {
+            "Sid": "CloudWatchMetricsAccess",
+            "Effect": "Allow",
+            "Action": [
+                "cloudwatch:GetMetricData"
+            ],
+            "Resource": "*"
         },
         {
             "Sid": "KMSDataEncryptionKeyAccess",
@@ -171,6 +196,16 @@ IAM Policy chi tiết gắn kèm với Role này:
             "Resource": "arn:aws:dynamodb:ap-southeast-1:*:table/finops-audit-trail"
         },
         {
+            "Sid": "DynamoDBRollbackCacheAccess",
+            "Effect": "Allow",
+            "Action": [
+                "dynamodb:GetItem",
+                "dynamodb:PutItem",
+                "dynamodb:DeleteItem"
+            ],
+            "Resource": "arn:aws:dynamodb:ap-southeast-1:*:table/finops-rollback-cache"
+        },
+        {
             "Sid": "SecretsManagerGetSlackSecret",
             "Effect": "Allow",
             "Action": "secretsmanager:GetSecretValue",
@@ -205,6 +240,19 @@ IAM Policy chi tiết gắn kèm với Role này:
             "Effect": "Allow",
             "Action": "execute-api:Invoke",
             "Resource": "arn:aws:execute-api:ap-southeast-1:*:*/*/POST/anomalies"
+        },
+        {
+            "Sid": "S3TelemetryBucketAccess",
+            "Effect": "Allow",
+            "Action": [
+                "s3:GetObject",
+                "s3:ListBucket",
+                "s3:PutObject"
+            ],
+            "Resource": [
+                "arn:aws:s3:::company-cdo-200000000012-telemetry",
+                "arn:aws:s3:::company-cdo-200000000012-telemetry/*"
+            ]
         },
         {
             "Sid": "KMSKeyAccess",
@@ -270,6 +318,7 @@ Chúng tôi triển khai mã hóa toàn diện dữ liệu cả khi lưu trữ (
 | Data Store | AWS Service | Encryption Method | KMS Key Used | SOC2 Compliance Note |
 |---|---|---|---|---|
 | **Audit Log Table** | Amazon DynamoDB | KMS Server-Side Encryption | `tf-2-cdo-03-kms-key` | Dữ liệu log hành động ngăn chặn được mã hóa trước khi ghi xuống đĩa cứng vật lý của AWS. |
+| **Rollback Cache Table** | Amazon DynamoDB | KMS Server-Side Encryption | `tf-2-cdo-03-kms-key` | Dữ liệu rollback payload dạng `boto3_equivalent` phục vụ hoàn tác trực tiếp. |
 | **Athena Query Results** | Amazon S3 | Server-Side Encryption (SSE-KMS) | `tf-2-cdo-03-kms-key` | Kết quả truy vấn tạm của Athena trên S3 được mã hóa tự động và tự xóa sau 7 ngày qua S3 Lifecycle Policy. |
 | **Billing Reports** | Amazon S3 | SSE-KMS với Object Lock | `tf-2-cdo-03-kms-key` | Bật tính năng Object Lock ở chế độ Compliance trong 90 ngày để chống sửa đổi/xóa log CUR thô. |
 
@@ -285,8 +334,7 @@ Chúng tôi triển khai mã hóa toàn diện dữ liệu cả khi lưu trữ (
 Nhật ký kiểm toán chi tiết giúp doanh nghiệp có khả năng truy vết nguồn gốc (non-repudiation) cho bất kỳ hành động can thiệp hạ tầng nào.
 
 ### 5.1 Cấu trúc bản ghi nhật ký kiểm toán (DynamoDB Schema)
-
-Mỗi khi Lambda thực hiện hành động ngăn chặn hoặc cập nhật trạng thái, một bản ghi chi tiết dạng JSON sẽ được đẩy vào bảng DynamoDB `finops-audit-trail` với cấu trúc chuẩn sau:
+Mỗi khi Lambda thực hiện hành động ngăn chặn (hoặc mô phỏng ở chế độ Dry-Run), một bản ghi chi tiết dạng JSON sẽ được đẩy vào bảng DynamoDB `finops-audit-trail`. Bản ghi này lưu vết chi tiết bao gồm thông tin về tác nhân (actor), trạng thái trước/sau của tài nguyên (before/after state) và payload rollback phục vụ hoàn tác:
 
 ```json
 {
@@ -294,16 +342,39 @@ Mỗi khi Lambda thực hiện hành động ngăn chặn hoặc cập nhật tr
     "Timestamp": "2026-06-24T00:01:15Z",
     "Squad": "squad-data-science",
     "Service": "AmazonRDS",
-    "ResourceID": "arn:aws:rds:ap-southeast-1:123456789012:db:db-staging-orphan-01",
+    "ResourceID": "arn:aws:rds:ap-southeast-1:123456789012:db:db-sandbox-orphan-01",
     "CostSpike": 400.0,
     "Confidence": 0.92,
     "AnomalyType": "runaway_usage",
     "ActionTaken": "AUTO_STOPPED",
-    "ContainmentDetails": "Successfully stopped RDS instance db-staging-orphan-01 and added tag FinOps_Action=Auto_Stopped",
-    "Actor": "aws-lambda-delete-resource-role",
-    "RollbackStatus": "PENDING"
+    "Actor": "arn:aws:iam::200000000012:role/tf-2-cdo-03-delete-resource-role",
+    "BeforeState": {
+        "Status": "available",
+        "Tags": {
+            "Environment": "sandbox",
+            "Squad": "data-science"
+        }
+    },
+    "AfterState": {
+        "Status": "stopping",
+        "Tags": {
+            "Environment": "sandbox",
+            "Squad": "data-science",
+            "FinOpsAction": "Auto_Stopped"
+        }
+    },
+    "RollbackPayload": {
+        "boto3_command": "start_db_instance",
+        "params": {
+            "DBInstanceIdentifier": "db-sandbox-orphan-01"
+        }
+    },
+    "RollbackStatus": "PENDING",
+    "ttl_expiry": 1782336075
 }
 ```
+
+* **Thời gian lưu trữ (Retention period):** Toàn bộ các bản ghi kiểm toán được cấu hình TTL tự động dọn dẹp bằng trường `ttl_expiry` với thời gian tồn tại tối thiểu là **90 ngày** (Timestamp + 90 ngày) theo đúng yêu cầu tuân thủ SOC2.
 
 ### 5.2 Idempotency Check and Deduplication Flow (Cơ chế kiểm tra trùng lặp và đối soát)
 

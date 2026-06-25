@@ -14,8 +14,9 @@ Tài liệu này đặc tả chi tiết thiết kế hạ tầng (Infrastructure
 
 1. **Luồng 1: Định kỳ quét chi phí và gọi AI Engine (Scheduled Batch Analysis Flow):**
    - Amazon EventBridge định kỳ kích hoạt Lambda Orchestrator (nằm trong VPC).
-   - Lambda Orchestrator thực hiện truy vấn dữ liệu chi tiêu thô (CUR) thông qua Amazon Athena và Amazon S3 (giao tiếp nội bộ an toàn bằng cách đi qua VPC Endpoints).
-   - Sau khi tổng hợp xong dữ liệu đầu vào, Lambda Orchestrator gửi dữ liệu cost bằng HTTP POST tới Internal Application Load Balancer (ALB).
+   - Lambda Orchestrator thực hiện truy vấn dữ liệu chi tiêu thô (CUR) từ S3 Bucket `company-cdo-200000000012-telemetry` thông qua Amazon Athena và Amazon S3 (giao tiếp nội bộ an toàn bằng cách đi qua VPC Endpoints). Đồng thời, Orchestrator truy vấn CloudWatch Metric Data (RequestCount từ ALB/CloudFront) để lấy dữ liệu `traffic_volume` của 24 giờ qua phục vụ lập dữ liệu `business_context` bắt buộc.
+   - **Cơ chế Fallback khi CUR bị trễ (>36h):** Nếu dữ liệu CUR chưa sẵn sàng, Orchestrator tự động gọi API Cost Explorer (daily CE API) để lấy dữ liệu 30 ngày gần nhất làm phương án dự phòng, xác định các tài nguyên thiếu (`missing_resources`) và khoảng chênh lệch chi phí (`current_ce_cost_gap_usd`), đồng thời bật cờ `telemetry_delay_event = true` trong payload.
+   - Sau khi tổng hợp xong dữ liệu đầu vào (gồm CUR, hiệu năng CloudWatch và ngữ cảnh doanh nghiệp), Lambda Orchestrator gửi yêu cầu phân tích `POST /v1/detect` qua HTTP POST tới Internal Application Load Balancer (ALB).
    - Internal ALB thực hiện cân bằng tải và định tuyến cuộc gọi đến các container của AI Engine chạy trên ECS Fargate nằm trong các Private Subnets của hai Availability Zones (`ap-southeast-1a` và `ap-southeast-1b`).
 2. **Luồng 2: Phản hồi bất thường và gửi cảnh báo bất đồng bộ (Asynchronous Anomaly & Alerting Flow):**
    - Sau khi AI Engine trên ECS Fargate phân tích xong dữ liệu, nếu phát hiện bất thường, nó sẽ gửi kết quả bằng HTTP POST đến API Gateway Private (thông qua VPC Endpoint execute-api nội bộ).
@@ -26,8 +27,9 @@ Tài liệu này đặc tả chi tiết thiết kế hạ tầng (Infrastructure
    - Kỹ sư hoặc Quản lý xem thông tin alert trên Slack và nhấn các nút bấm tương tác (Approve / Rollback).
    - Slack Server gửi callback HTTP POST tới Lambda Function URL (Public Endpoint) của Lambda Delete Resource (nằm ngoài VPC).
    - Lambda Delete Resource tiến hành xác thực chữ ký của Slack (Slack Signature Verification).
-   - Nếu chữ ký hợp lệ, Lambda sẽ Assume Role sang tài khoản Dev (`Dev Account`) để thực thi dừng (Stop) tài nguyên hoặc hoàn tác (Start) tài nguyên thông qua các thư viện AWS API (`boto3`).
-   - Kết quả thực thi được ghi nhận và cập nhật vào bảng DynamoDB để lưu vết kiểm toán phục vụ chuẩn SOC2.
+   - Nếu chữ ký hợp lệ và hành động là **Approve (Containment)**: Lambda thực thi dừng (Stop) tài nguyên bằng lệnh tương ứng từ `applied_payload` trong kế hoạch hành động. Sau đó gửi `POST /v1/verify` để AI xác minh hiệu quả.
+   - Nếu hành động là **Rollback**: Lambda truy xuất trực tiếp lệnh hoàn tác (`boto3_equivalent`) được lưu trữ tại bảng DynamoDB `finops-rollback-cache` (được ghi lại bởi Orchestrator ngay khi nhận kết quả `DecideResponse` từ AI Engine), thực thi lệnh trực tiếp qua thư viện AWS API (`boto3`) để khởi động (Start) lại tài nguyên, sau đó gọi `POST /v1/audit/{audit_id}/rollback` đồng thời đẩy thông báo vào SQS `finops-watch-rollback` để cập nhật trạng thái audit và đóng vòng lặp kiểm tra của AI Engine.
+   - Kết quả thực thi được ghi nhận và cập nhật vào bảng DynamoDB `finops-audit-trail` để lưu vết kiểm toán phục vụ chuẩn SOC2.
 
 ---
 
@@ -37,9 +39,9 @@ Tài liệu này đặc tả chi tiết thiết kế hạ tầng (Infrastructure
 |---|---|---|---|
 | Compute | AWS Lambda & Amazon ECS Fargate | Lambda dùng cho Batch Orchestration và Alert Processing để tối ưu hóa chi phí chạy rỗng (pay-per-use). ECS Fargate host AI Engine nhằm cô lập hoàn toàn môi trường phân tích dữ liệu, tự động co giãn. | $0.169 / tenant / tháng |
 | API entry | Amazon API Gateway (Private) & Internal ALB | API Gateway làm cổng tiếp nhận kết quả phân tích từ ECS đẩy vào SQS. Internal ALB chịu trách nhiệm cân bằng tải và định tuyến traffic từ Lambda Orchestrator vào các ECS Task ở 2 AZs. | $0.374 / tenant / tháng |
-| Database | Amazon DynamoDB | Lưu trữ Audit Trail của các hành động ngăn chặn/hoàn tác và thông tin kiểm tra trùng lặp (Idempotency check). Hỗ trợ mã hóa KMS và tự động xóa bản ghi cũ bằng TTL. | $0.001 / tenant / tháng |
-| Storage | Amazon S3 | Lưu trữ dữ liệu hóa đơn thô (S3 CUR bucket) phục vụ Athena và lưu trữ artifact model cho AI Engine. | $0.001 / tenant / tháng |
-| Event bus | Amazon EventBridge & Amazon SQS | EventBridge kích hoạt cron schedule chạy batch. SQS làm hàng đợi trung gian nhận kết quả phân tích, giúp bất đồng bộ hóa luồng gửi alert và bảo vệ hệ thống khỏi quá tải. | $0.001 / tenant / tháng |
+| Database | Amazon DynamoDB | Lưu trữ Audit Trail (bảng `finops-audit-trail`), bộ đệm hoàn tác (`finops-rollback-cache`), bảng bộ nhớ đệm chống trùng lặp (`finops-idempotency-{env}`) và kho lưu trữ đặc trưng (`finops-feature-store-{env}`). Hỗ trợ mã hóa KMS, phân tách dữ liệu và tự động dọn dẹp log cũ bằng cơ chế TTL. | $0.002 / tenant / tháng |
+| Storage | Amazon S3 | Lưu trữ dữ liệu hóa đơn thô (S3 bucket `company-cdo-200000000012-telemetry`) phục vụ Athena, lưu trữ rollback-cache dự phòng và artifact model cho AI Engine. | $0.001 / tenant / tháng |
+| Event bus | Amazon EventBridge & Amazon SQS | EventBridge kích hoạt cron schedule chạy batch. SQS gồm hàng đợi `finops-anomaly-queue` (nhận alert), `finops-watch-audit` (báo cáo log audit sang AI) và `finops-watch-rollback` (báo cáo hoàn tất rollback). | $0.001 / tenant / tháng |
 | Observability | Amazon QuickSight & Amazon CloudWatch | QuickSight hiển thị chi phí trực quan cho CFO và các phòng ban mà không cần tự vận hành hạ tầng Dashboard. CloudWatch thu thập logs và metrics của container/Lambda. | $0.60 / tenant / tháng |
 
 ---
@@ -103,23 +105,20 @@ Việc loại bỏ hoàn toàn NAT Gateway ra khỏi VPC giúp cdo-03 tiết ki�
 ## 5. Alternatives considered
 
 ### 5.1 Compute layer
-
-- **Option A (Lambda + API GW):** Ưu điểm là chi phí cực rẻ, tự động co giãn không giới hạn. Nhược điểm là giới hạn 15 phút không phù hợp nếu mô hình AI cần phân tích lượng CUR lịch sử khổng lồ.
-- **Option B (ECS Fargate + ALB):** Ưu điểm là không bị giới hạn thời gian chạy, phù hợp với container đóng gói sẵn của AI. Nhược điểm là phát sinh chi phí cố định cho task chạy nền.
-- **Chosen**: Kết hợp cả hai (Serverless Hybrid). Lambda làm Orchestrator chạy batch nhanh, ECS Fargate làm Compute host AI Engine (chạy 2 task trên 2 AZs kết nối qua Internal ALB).
+*   **Option A (Lambda + API GW):** Chi phí cực rẻ, co giãn tốt nhưng giới hạn 15 phút chạy không phù hợp cho AI Engine phân tích CUR lịch sử lớn.
+*   **Option B (ECS Fargate + ALB):** Không giới hạn thời gian chạy, phù hợp đóng gói AI. Nhược điểm là phát sinh chi phí cố định cho container chạy rỗng.
+*   **Chosen (Serverless Hybrid):** Kết hợp cả hai. Lambda làm Orchestrator chạy batch nhanh, ECS Fargate làm Compute host AI Engine (chạy 2 task trên 2 AZs kết nối qua Internal ALB).
 
 ### 5.2 Database
-
-- **Option A (Amazon RDS PostgreSQL):** Khả năng truy vấn mạnh mẽ bằng SQL, thích hợp cho các quan hệ phức tạp. Nhược điểm là chi phí duy trì đắt đỏ (tối thiểu ~$15/tháng), vi phạm trực tiếp ngân sách của CFO.
-- **Chosen**: Amazon DynamoDB. Thiết kế serverless hoàn toàn, ghi nhật ký kiểm toán nhanh với chi phí tiệm cận 0, hỗ trợ TTL tự động dọn dẹp dữ liệu cũ sau 90 ngày.
+*   **Option A (RDS PostgreSQL):** Truy vấn SQL mạnh nhưng chi phí duy trì cao (tối thiểu ~$15/tháng), không tối ưu ngân sách của CFO.
+*   **Chosen (Amazon DynamoDB):** Thiết kế serverless hoàn toàn, ghi log tốc độ cao với chi phí bằng 0 ở quy mô nhỏ, tự động dọn dẹp qua TTL sau 90 ngày.
 
 ---
 
 ## 6. Scaling strategy
-
-- **Vertical**: Không cấu hình (ECS Task được gán cứng ở mức 1 vCPU và 2 GB RAM).
-- **Horizontal**: ECS Service Auto Scaling tự động tăng giảm số lượng task thực thi.
-- **Triggers**: Scale-up khi CPU Utilization trung bình >= 70% hoặc số lượng Request vượt quá 100 per task. Giới hạn Min = 2 tasks (trên 2 AZs), Max = 10 tasks để kiểm soát ngân sách.
+*   **Vertical:** Cấu hình cố định 1 vCPU và 2 GB RAM.
+*   **Horizontal:** Tự động co giãn số lượng task bằng ECS Auto Scaling.
+*   **Triggers:** Scale-up khi CPU >= 70% hoặc Request > 100 per task. Giới hạn Min = 2 tasks (2 AZs), Max = 10 tasks để tối ưu ngân sách.
 
 ---
 
@@ -131,6 +130,27 @@ Việc loại bỏ hoàn toàn NAT Gateway ra khỏi VPC giúp cdo-03 tiết ki�
 | AZ outage | CloudWatch Alarm / Route53 Health check | Internal ALB tự động ngắt định tuyến tới AZ gặp sự cố, đẩy 100% traffic sang AZ còn lại. | < 5s | 0 |
 | API Gateway / SQS outage | CloudWatch Alarm / API Timeout | AI Engine chuyển sang cơ chế ghi đè log lỗi cục bộ và thực hiện retry (Exponential Backoff). | < 5min | < 1min |
 | Region outage | External Synthetics Monitor | Định tuyến failover sang Backup Region (chế độ Design-only). | TBD | TBD |
+
+---
+
+## 8. Safe Containment & Dry-Run Mode
+
+### 8.1 Ba nguyên tắc giới hạn cứng (3 Boundary Constraints)
+Hệ thống FinOps Watch tuân thủ tuyệt đối các giới hạn an toàn để không ảnh hưởng đến hoạt động kinh doanh:
+1. **NEVER terminate prod**: Tuyệt đối không tự động tắt, xóa hoặc thay đổi bất kỳ tài nguyên nào thuộc môi trường Production.
+2. **NEVER delete data**: Tuyệt đối không xóa bất kỳ cơ sở dữ liệu (RDS/DynamoDB) hay file dữ liệu S3 của khách hàng ở mọi môi trường.
+3. **NEVER modify IAM**: Tuyệt đối không tự động sửa đổi hoặc cập nhật phân quyền IAM hoặc Security Group ở runtime để bảo đảm an toàn bảo mật.
+
+### 8.2 Các kịch bản ngăn chặn (Containment Patterns)
+Hệ thống thiết kế 3 kịch bản ngăn chặn khác nhau tùy thuộc vào loại tài nguyên và mức độ tin cậy của thuật toán AI:
+* **EC2 Auto-Stop (Implemented - Đang triển khai)**: Tự động gọi API dừng (Stop) các EC2 Instance được xác định là nhàn rỗi (idle) hoặc chi phí tăng bất thường trên môi trường Sandbox/Dev sau khi hết giờ làm việc.
+* **RDS Auto-Stop (Designed - Bản thiết kế)**: Dừng (Stop) tạm thời các cơ sở dữ liệu RDS MySQL/PostgreSQL không phát sinh kết nối trên môi trường Sandbox/Dev để cắt giảm chi phí chạy rỗng.
+* **Alert-only & Resource Tagging (Designed - Bản thiết kế)**: Gắn nhãn `FinOpsAlert=TRUE` lên tài nguyên có cảnh báo bất thường để CFO và kỹ sư dễ dàng nhận diện trên Dashboard, không can thiệp tắt máy đối với các tài nguyên nhạy cảm hoặc có confidence score của AI dưới 80%.
+
+### 8.3 Chế độ chạy mô phỏng (Dry-Run Mode)
+* **Bắt buộc đối với mọi kịch bản:** Toàn bộ 3 kịch bản ngăn chặn trên đều phải hỗ trợ tham số `dry_run = true` khi gọi xử lý.
+* **Logic vận hành:** Khi kích hoạt dry-run mode, Lambda Delete Resource sẽ bỏ qua việc gọi API AWS để dừng tài nguyên thực tế. Thay vào đó, Lambda sẽ ghi nhận trạng thái mô phỏng thành công (`DRY_RUN_SUCCESS`) vào bảng DynamoDB Audit Trail, tạo cấu trúc rollback giả định, và gửi tin nhắn cảnh báo Slack dưới dạng: `[DRY-RUN] Phát hiện tài nguyên lãng phí. Hành động mô phỏng: Tắt RDS Instance database-dev-01.`
+* **Mục đích:** Đảm bảo an toàn vận hành, cho phép đội ngũ kỹ sư kiểm thử độ chính xác của mô hình AI trước khi kích hoạt cơ chế tự động thực thi thật.
 
 ---
 

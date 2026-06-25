@@ -5,18 +5,17 @@
      Word target: 800-1500 từ -->
 
 ## 1. Đề tài context (Bối cảnh đề tài)
-
-Khách hàng của dự án là **CFO của một công ty quy mô trung bình (mid-size)** đang vận hành hệ thống trên môi trường multi-account AWS (AWS Organizations đã được thiết lập nhưng chưa kiểm soát chặt chẽ). Bộ phận kỹ thuật của công ty gồm khoảng 80 kỹ sư, chia thành 12 squads độc lập. Hiện tại, cả đội tài chính (Finance) và đội kỹ thuật (Engineering) đều không có tầm nhìn liên tục về chi phí (no continuous cost visibility), chỉ nhận báo cáo chi phí hàng tuần.
+Khách hàng là **CFO của công ty quy mô trung bình (mid-size)** đang chạy multi-account AWS (12 squads, 80 kỹ sư). Hiện tại, doanh nghiệp thiếu tầm nhìn chi phí liên tục (no continuous cost visibility).
 
 **Vấn đề cốt lõi:**
-Tháng trước, hóa đơn AWS của công ty tăng đột biến **2.3 lần** (từ mức cơ sở ~$180,000 lên ~$420,000) mà không rõ nguyên nhân lập tức. Sau một tuần tìm kiếm thủ công, đội tài chính mới phát hiện một nhà phát triển quên tắt cụm máy chủ thử nghiệm (training cluster) ở môi trường Sandbox, tiêu tốn **$400/ngày liên tục trong 18 ngày** (gây lãng phí ~$7,000).
+Tháng trước, hóa đơn AWS tăng đột biến **2.3 lần** (từ ~$180,000 lên ~$420,000). Sau một tuần tìm kiếm thủ công, đội tài chính phát hiện một cụm máy chủ thử nghiệm (training cluster) ở Sandbox chạy rỗng liên tục 18 ngày, gây lãng phí ~$7,000 ($400/ngày).
 
 **Mục tiêu giải pháp:**
-Xây dựng nền tảng hạ tầng **FinOps Watch** hoạt động liên tục nhằm:
-1.  Tự động thu thập dữ liệu chi phí (S3 CUR và Cost Explorer API).
-2.  Tích hợp AI Engine để phát hiện bất thường chi phí (anomaly detection).
-3.  Phân luồng cảnh báo thông minh đến đúng đối tượng (Finance và Engineering qua các kênh Slack riêng biệt).
-4.  Thực thi các biện pháp ngăn chặn an toàn (Safe Containment) trên môi trường Dev/Sandbox (tắt tài nguyên theo lịch, giới hạn quota, gắn tag kiểm tra) và cung cấp Dashboard trực quan cho bộ phận Tài chính.
+Xây dựng nền tảng hạ tầng **FinOps Watch** nhằm:
+1. Tự động thu thập dữ liệu chi phí (S3 CUR và Cost Explorer API).
+2. Tích hợp AI Engine để phát hiện bất thường chi phí (anomaly detection).
+3. Gửi cảnh báo thông minh đến đội Tài chính và Kỹ thuật qua Slack.
+4. Thực thi ngăn chặn an toàn (Safe Containment) ở Sandbox/Dev và cung cấp Dashboard cho Tài chính.
 
 ---
 
@@ -26,13 +25,15 @@ Dưới đây là các yêu cầu phi chức năng của hạ tầng được tr
 
 | NFR | Target (Chỉ tiêu) | Justification (Cơ sở xác định) |
 |---|---|---|
-| **Multi-tenant scale** | $\ge 50$ tenants (squads/accounts) | Yêu cầu mở rộng trong tương lai của hệ thống Organizations doanh nghiệp. |
+| **Multi-tenant scale** | >= 50 tenants (squads/accounts) | Yêu cầu mở rộng trong tương lai của hệ thống Organizations doanh nghiệp. |
 | **SLO p99 latency** | < 2000ms | Thời gian phản hồi của API phát hiện bất thường từ AI Engine (sẽ thống nhất chi tiết trong API Contract). |
-| **Availability** | $\ge 99.5\%$ | Cam kết mức độ hoạt động ổn định của hệ thống giám sát. |
+| **Availability** | >= 99.5% | Cam kết mức độ hoạt động ổn định của hệ thống giám sát. |
 | **Error rate** | < 0.5% | Tỷ lệ lỗi cuộc gọi API của hệ thống giám sát. |
 | **Cost per tenant/month** | < $5 / tenant / month | Mục tiêu tối ưu chi phí hạ tầng của chính hệ thống FinOps Watch (được đo lường thực tế vào Tuần 12). |
 | **Onboarding SLA** | < 30 phút | Thời gian tự động thiết lập quyền giám sát và phân bổ tài nguyên cho một Squad mới. |
-| **Security baseline** | IAM least-privilege & Audit log $\ge 90$ ngày | Đảm bảo an toàn hạ tầng và tuân thủ các kiểm soát của chuẩn SOC2 Type II. |
+| **Security baseline** | IAM least-privilege & Audit log >= 90 ngày | Đảm bảo an toàn hạ tầng và tuân thủ các kiểm soát của chuẩn SOC2 Type II. |
+| **Model Precision** | Precision >= 80%, FP <= 10% | Đảm bảo độ tin cậy của mô hình học máy trên dữ liệu backtest 3 tháng để tránh báo động giả. |
+| **Batch Cadence** | 24 giờ | Chu kỳ quét dữ liệu được chọn tối ưu để cân bằng chi phí vận hành và tính kịp thời. |
 
 ---
 
@@ -43,6 +44,10 @@ Nhóm CDO cdo-03 lựa chọn mô hình kiến trúc **Serverless-First kết h�
 1. **Zero-NAT Cost Optimization (Tối ưu hóa chi phí loại bỏ NAT):** NAT Gateway có chi phí cố định tối thiểu khá cao (~$32/tháng/NAT) và phí xử lý dữ liệu ($0.045/GB). Để giải quyết triệt để vấn đề này, cdo-03 đưa toàn bộ các Lambda thực hiện nhiệm vụ gọi ra bên ngoài (bắn Alert sang Slack và thực hiện hành động ngăn chặn/hoàn tác từ Slack Callback) ra **ngoài VPC (Non-VPC)**. Các Lambda này có thể truy cập internet công cộng để gọi webhook/API trực tiếp và hoàn toàn miễn phí.
 2. **VPC Endpoints cho lưu lượng nội bộ:** Các tài nguyên nhạy cảm (ECS Fargate AI Engine, Lambda Orchestrator) được giữ hoàn toàn trong Private Subnets của VPC và truy cập các dịch vụ AWS managed (S3, Athena, DynamoDB, Secrets Manager, ECR, API Gateway) qua **VPC Endpoints (AWS PrivateLink)**.
 3. **Bất đồng bộ hóa qua API Gateway và SQS:** ECS Fargate sau khi xử lý xong sẽ gửi kết quả bằng HTTP POST nội bộ đến Private API Gateway, từ đó tích hợp trực tiếp đẩy thẳng vào SQS. SQS sẽ kích hoạt Lambda Alert Processor (nằm ngoài VPC) để gửi thông báo Slack. Việc này giúp tách biệt luồng xử lý của AI Engine và luồng gửi cảnh báo, tránh rủi ro quá tải hoặc timeout.
+4. **Biện hộ chu kỳ quét dữ liệu (Batch Cadence Trade-off Defense):** Nhóm quyết định lựa chọn chu kỳ chạy batch **24 giờ** (Daily Batch) thay vì 12 giờ hoặc 48 giờ dựa trên sự đánh đổi kỹ lưỡng:
+   * *Độ tươi của dữ liệu (Data Freshness) và Tốc độ phát hiện (Detection Speed):* AWS Cost and Usage Report (CUR) được AWS ghi ra S3 với độ trễ tự nhiên từ 8 đến 24 giờ. Do đó, việc thiết lập chu kỳ quét ngắn hơn (ví dụ: 12 giờ) không giúp hệ thống có được dữ liệu chi phí mới hơn từ CUR, mà chỉ làm lãng phí số lần gọi API và ECS compute.
+   * *Rủi ro báo động giả (False Positive Risk):* Chu kỳ 24 giờ cho phép dữ liệu chi tiêu và CloudWatch metrics được tổng hợp và làm mịn trong một ngày trọn vẹn, giúp mô hình AI Engine tránh việc đánh nhãn nhầm các đỉnh tăng tải ngắn hạn (transient workload spike) làm cảnh báo sai tới CFO.
+   * *Tối ưu hóa chi phí vận hành:* Giảm tần suất gọi Bedrock API để phân tích suy diễn xuống 1 lần/ngày giúp tiết kiệm đáng kể chi phí token, duy trì chi phí hạ tầng ở mức tối thiểu dưới $5/tenant/tháng theo yêu cầu của khách hàng.
 
 ---
 
@@ -72,13 +77,13 @@ Hạ tầng và quá trình triển khai phải tuân thủ nghiêm ngặt các 
 Đây là các câu hỏi chưa rõ thông tin kỹ thuật cần được phỏng vấn làm rõ trong giai đoạn thiết kế (W11 T2-T3):
 
 ### A. Câu hỏi dành cho Client (CFO/Mentor)
-*   [ ] **Q1:** Định dạng file dữ liệu CUR thô do AWS cung cấp trên S3 là gì (Parquet, GZIP CSV, hay ZIP)? Đường dẫn S3 bucket chứa dữ liệu lịch sử 3 tháng để test backtest nằm ở đâu?
-*   [ ] **Q2:** Client có bật tính năng Hourly Cost trong Cost Explorer và chấp nhận trả phí gọi API ($0.01/request) để lấy dữ liệu nhanh hơn, hay chỉ dùng CUR S3 mặc định (chấp nhận độ trễ 8-24h)?
-*   [ ] **Q3:** Cơ chế phân biệt chi phí giữa các Squad hiện tại dựa trên cấu trúc AWS Multi-account (mỗi squad 1 account) hay dựa trên Resource Tagging? Quy định đặt tên tag cụ thể là gì?
-*   [ ] **Q4:** Client muốn cơ chế thực thi ngăn chặn (Containment) trên Sandbox chạy tự động hoàn toàn (Auto-apply) hay phải có nút bấm xác nhận phê duyệt (Approval Gate) trên Slack/Dashboard?
-*   [ ] **Q5:** Lịch sử kiểm toán (Audit Trail) cho các hành động ngăn chặn có bắt buộc phải lưu khóa cứng trên S3 Object Lock (WORM storage) để tuân thủ SOC2 không, hay có thể lưu ở DynamoDB mã hóa KMS?
+*   [ ] **Q1:** Định dạng file CUR thô trên S3 là gì? Đường dẫn S3 chứa dữ liệu lịch sử 3 tháng để backtest ở đâu?
+*   [ ] **Q2:** Client chấp nhận trả phí gọi Cost Explorer API ($0.01/request) để lấy dữ liệu nhanh hay chỉ dùng CUR S3 (trễ 8-24h)?
+*   [ ] **Q3:** Cơ chế phân biệt chi phí giữa các Squad dựa trên AWS Multi-account hay Resource Tagging? Quy định đặt tên tag cụ thể là gì?
+*   [ ] **Q4:** Muốn cơ chế thực thi ngăn chặn (Containment) trên Sandbox chạy tự động hoàn toàn hay cần phê duyệt (Approval Gate) trên Slack?
+*   [ ] **Q5:** Nhật ký kiểm toán (Audit Trail) có bắt buộc lưu khóa cứng trên S3 Object Lock không, hay có thể lưu ở DynamoDB mã hóa KMS?
 
 ### B. Câu hỏi dành cho Nhóm AI (AIOps)
-*   [ ] **Q6:** AI Engine yêu cầu dữ liệu chi phí đầu vào ở dạng thô chi tiết (line-item CUR) hay dữ liệu đã tổng hợp (aggregated metrics)?
-*   [ ] **Q7:** Nhóm AI sẽ deploy AI Engine dưới dạng nào (Docker container chạy trên ECS Fargate hay AWS Lambda)? AI có cần database riêng để lưu baseline không?
-*   [ ] **Q8:** Nhóm AI có cam kết deploy được bản API giả lập (Mock/Skeleton Endpoint) đúng định dạng request/response vào chiều Thứ 5 W11 để CDO tích hợp trước không?
+*   [ ] **Q6:** AI Engine yêu cầu dữ liệu đầu vào dạng thô chi tiết (line-item CUR) hay dữ liệu đã tổng hợp (aggregated)?
+*   [ ] **Q7:** Nhóm AI deploy AI Engine dạng Docker container chạy trên ECS Fargate hay AWS Lambda? AI có cần database riêng để lưu baseline không?
+*   [ ] **Q8:** Nhóm AI có cam kết deploy bản API giả lập (Mock Endpoint) đúng định dạng request/response để CDO tích hợp trước không?
