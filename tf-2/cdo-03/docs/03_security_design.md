@@ -1,192 +1,360 @@
-# Security Design - Task force <N> · CDO <M>
+# Security Design - Task Force 2 · CDO cdo-03
 
-<!-- Doc owner: <Nhóm CDO>
-     Status: Draft (W11 T4) → Final (W11 T6) → Refined (W12 T4)
-     Word target: 1200-2000 từ
-     Scope: DevOps-level security (network, IAM, secrets, encryption, audit, K8s if applicable).
-     Out of scope: app-level authN/authZ deep, threat modeling STRIDE, SIEM integration, Security Control Matrix - là phần SDE/SecOps, không trong scope DevOps capstone. -->
-
-> **📌 Capstone scope guide**: file này focus vào những gì DevOps thực sự cấu hình + deploy. Không phải security audit document đầy đủ enterprise.
->
-> **W11 EOD T6 minimum**: §1 + §2 + §3 + §4 + §7 (skeleton) + §8 (open questions)
-> **W12 EOD T4 final**: tất cả section refined với evidence (config files, IAM policy snippets, KMS key ARN, audit log sample)
+Tài liệu này trình bày chi tiết thiết kế bảo mật hạ tầng (Security Architecture Design) cho hệ thống FinOps Watch do nhóm CDO cdo-03 triển khai. Thiết kế này tập trung vào việc bảo vệ mạng, kiểm soát truy cập (IAM), quản lý bí mật (Secrets), mã hóa dữ liệu, nhật ký kiểm toán (Audit Trail) và các điểm đối soát tuân thủ chuẩn SOC2 Type II và GDPR.
 
 ---
 
-## 1. Network Security
+## 1. Network Security (An ninh mạng)
+
+Hạ tầng FinOps Watch được thiết kế trên mô hình mạng an toàn, tuân thủ nguyên tắc cách ly và tối thiểu hóa diện tấn công (minimizing attack surface). Toàn bộ tài nguyên xử lý dữ liệu và AI Engine được đặt trong mạng riêng tư (Private Subnets) và chỉ kết nối ra ngoài thông qua các cổng kiểm soát. Đặc biệt, VPC được thiết kế theo mô hình **Zero-NAT** để loại bỏ chi phí NAT Gateway và giảm thiểu tối đa rủi ro bảo mật.
 
 ### 1.1 Network Diagram
 
-<!-- Mermaid diagram thể hiện VPC layout, subnet, SG, ALB, NAT, internet gateway. -->
+Sơ đồ mạng dưới đây biểu diễn cấu trúc VPC, sự phân bổ các Subnet và luồng đi của dữ liệu:
 
 ```mermaid
-graph TB
-    subgraph "VPC tf-<N> (10.0.0.0/16)"
-        subgraph "Public subnet"
-            ALB[ALB internal]
+graph TD
+    subgraph "AWS Cloud (ap-southeast-1)"
+        subgraph "VPC tf-2-cdo-03 (10.0.0.0/16)"
+            subgraph "Private Subnets (10.0.10.0/24, 10.0.11.0/24)"
+                Orchestrator[Lambda Orchestrator]
+                AIEngine[ECS Fargate Tasks]
+                ALB[Internal ALB]
+            end
+
+            VPCE[VPC Endpoints Interface/Gateway]
         end
-        subgraph "Private subnet (app)"
-            ENGINE[AI Engine task]
-        end
-        subgraph "Private subnet (data)"
-            DB[(RDS/DynamoDB)]
-        end
+
+        Lambda_Alert[Lambda Alert Processor - Non-VPC]
+        Lambda_Delete[Lambda Delete Resource - Non-VPC]
+        APIGW[Private API Gateway]
+        SQS[SQS Queue]
+        DynamoDB[(DynamoDB Audit Trail)]
+        Athena[Amazon Athena]
+        S3_CUR[(S3 CUR Bucket)]
+        ECR[Amazon ECR]
     end
-    ALB --> ENGINE --> DB
+
+    Slack[Slack Workspace]
+
+    Orchestrator -->|1. Query CUR| VPCE --> Athena & S3_CUR
+    Orchestrator -->|2. POST Cost| ALB --> AIEngine
+    AIEngine -->|3. Send results| VPCE --> APIGW --> SQS
+    SQS -->|4. Trigger| Lambda_Alert
+    Lambda_Alert -->|5. Log Audit| VPCE --> DynamoDB
+    Lambda_Alert -->|6. Post Alert| Slack
+
+    Slack -->|7. Callback Click| Lambda_Delete
+    Lambda_Delete -->|8. Run boto3| Dev_Account[("Dev Account Resources")]
+    Lambda_Delete -->|9. Update Log| VPCE --> DynamoDB
 ```
 
 ### 1.2 Security Groups
 
-| SG name | Inbound | Outbound | Attached to |
-|---|---|---|---|
-| `tf-<N>-alb-sg` | 443 từ CDO platforms trong task force | 8080 to app-sg | ALB |
-| `tf-<N>-app-sg` | 8080 từ alb-sg | 5432 to db-sg, 443 to Bedrock/Secrets Manager | ECS/Lambda task |
-| `tf-<N>-db-sg` | 5432 từ app-sg | (none) | RDS/DocDB |
+Chúng tôi áp dụng quy tắc chặn hoàn toàn mặc định (Default Deny All) và chỉ mở các cổng giao tiếp thực sự cần thiết thông qua Security Groups:
 
-### 1.3 Network ACL / VPC Endpoint
+| SG Name | Inbound (Chiều vào) | Outbound (Chiều ra) | Attached To (Gắn vào) | Justification (Lý do cấu hình) |
+|---|---|---|---|---|
+| `tf-2-cdo-03-orchestrator-sg` | Không nhận kết nối trực tiếp (Lambda được kích hoạt bởi EventBridge) | * Port 443 to `alb-sg`<br>* Port 443 to `vpc-endpoints-sg` | AWS Lambda Orchestrator | Chỉ cho phép Lambda gọi API của AI Engine qua Internal ALB và truy cập dịch vụ AWS qua VPC Endpoints. |
+| `tf-2-cdo-03-alb-sg` | Port 443 từ `orchestrator-sg` | Port 8080 to `ai-engine-sg` | Internal ALB | Nhận traffic từ Lambda Orchestrator và điều phối đến các ECS Task trong Private Subnet. |
+| `tf-2-cdo-03-ai-engine-sg` | Port 8080 từ `alb-sg` | Port 443 to `vpc-endpoints-sg` | ECS Fargate Tasks (AI Engine) | Chỉ tiếp nhận yêu cầu phân tích từ Internal ALB. Mọi chiều đi ra ngoài đều phải qua VPC Endpoints. |
+| `tf-2-cdo-03-vpc-endpoints-sg` | Port 443 từ `orchestrator-sg` và `ai-engine-sg` | Không có (None) | VPC Interface Endpoints (execute-api, Secrets Manager, ECR, DynamoDB) | Cho phép các tài nguyên trong Private Subnet kết nối an toàn tới các dịch vụ AWS thông qua Private IP nội bộ. |
 
-<!-- Liệt kê VPC endpoint (Bedrock, Secrets Manager, S3) nếu có. Mục đích: traffic không ra Internet, chạy private. -->
+### 1.3 VPC Endpoints & Zero-NAT Routing
 
-- VPC endpoint cho Bedrock runtime: <ARN>
-- VPC endpoint cho Secrets Manager: <ARN>
-- VPC endpoint cho S3 (audit storage): <ARN>
+Để loại bỏ hoàn toàn NAT Gateway và bảo vệ luồng dữ liệu nhạy cảm, hệ thống triển khai các VPC Endpoints đặc thù:
+
+1.  **VPC Gateway Endpoint cho Amazon S3:** Định tuyến toàn bộ lưu lượng truy cập từ Lambda/Athena tới S3 CUR Bucket hoàn toàn qua mạng nội bộ của AWS, không đi qua NAT Gateway.
+2.  **VPC Interface Endpoint cho Amazon API Gateway (execute-api):** Đảm bảo ECS Fargate kết nối và gửi kết quả phân tích sang API Gateway Private hoàn toàn nội bộ.
+3.  **VPC Interface Endpoint cho AWS Secrets Manager & ECR:** Cho phép ECS Fargate lấy các thông tin cấu hình nhạy cảm và pull Docker image mà không cần đi qua Internet.
 
 ---
 
-## 2. IAM & Access Control
+## 2. IAM & Access Control (Quản lý định danh và truy cập)
 
-### 2.1 Service Roles
+Nguyên tắc đặc quyền tối thiểu (Least Privilege Access) được áp dụng chặt chẽ cho toàn bộ các IAM Roles và Policies trong hệ thống. Chúng tôi phân ranh giới rõ ràng giữa các quyền thao tác trên môi trường Sandbox và cấm tuyệt đối các thao tác can thiệp trực tiếp trên môi trường Production.
 
-| Role | Used by | Permissions (least-privilege) |
+### 2.1 Service Roles và IAM Policies Detail
+
+#### A. Role: `tf-2-cdo-03-orchestrator-role` (Lambda Orchestrator Service Role)
+Role này chỉ được cấp các quyền đọc dữ liệu chi phí từ Athena/S3, gọi ECS Fargate thông qua Internal ALB, và ghi log vào DynamoDB.
+
+Dưới đây là IAM Policy chi tiết gắn kèm với Role này:
+
+```json
+{
+    "Version": "2012-10-17",
+    "Statement": [
+        {
+            "Sid": "AthenaQueryExecution",
+            "Effect": "Allow",
+            "Action": [
+                "athena:StartQueryExecution",
+                "athena:StopQueryExecution",
+                "athena:GetQueryExecution",
+                "athena:GetQueryResults",
+                "athena:GetWorkGroup"
+            ],
+            "Resource": "arn:aws:athena:ap-southeast-1:*:workgroup/primary"
+        },
+        {
+            "Sid": "GlueMetadataAccess",
+            "Effect": "Allow",
+            "Action": [
+                "glue:GetDatabase",
+                "glue:GetTable",
+                "glue:GetPartitions"
+            ],
+            "Resource": [
+                "arn:aws:glue:ap-southeast-1:*:catalog",
+                "arn:aws:glue:ap-southeast-1:*:database/finops_db",
+                "arn:aws:glue:ap-southeast-1:*:table/finops_db/cur"
+            ]
+        },
+        {
+            "Sid": "S3CURDataAccess",
+            "Effect": "Allow",
+            "Action": [
+                "s3:GetObject",
+                "s3:ListBucket",
+                "s3:PutObject"
+            ],
+            "Resource": [
+                "arn:aws:s3:::finops-billing-data-cdo03",
+                "arn:aws:s3:::finops-billing-data-cdo03/*"
+            ]
+        },
+        {
+            "Sid": "DynamoDBAuditTrailWrite",
+            "Effect": "Allow",
+            "Action": [
+                "dynamodb:PutItem",
+                "dynamodb:GetItem"
+            ],
+            "Resource": "arn:aws:dynamodb:ap-southeast-1:*:table/finops-audit-trail"
+        },
+        {
+            "Sid": "KMSDataEncryptionKeyAccess",
+            "Effect": "Allow",
+            "Action": [
+                "kms:Decrypt",
+                "kms:GenerateDataKey"
+            ],
+            "Resource": "arn:aws:kms:ap-southeast-1:*:key/tf-2-cdo-03-kms-key"
+        }
+    ]
+}
+```
+
+#### B. Role: `tf-2-cdo-03-delete-resource-role` (Lambda Delete Resource Service Role)
+Role này được gán cho Lambda xử lý hành động ngăn chặn (Approve/Rollback) kích hoạt từ Slack. Nó cần quyền Assume Role sang tài khoản Dev (`Dev Account`) để thực hiện dừng tài nguyên lãng phí.
+
+IAM Policy chi tiết gắn kèm với Role này:
+
+```json
+{
+    "Version": "2012-10-17",
+    "Statement": [
+        {
+            "Sid": "AssumeDevAccountRole",
+            "Effect": "Allow",
+            "Action": "sts:AssumeRole",
+            "Resource": "arn:aws:iam::200000000012:role/FinOpsContainmentRole"
+        },
+        {
+            "Sid": "DynamoDBAuditTrailUpdate",
+            "Effect": "Allow",
+            "Action": [
+                "dynamodb:UpdateItem",
+                "dynamodb:PutItem"
+            ],
+            "Resource": "arn:aws:dynamodb:ap-southeast-1:*:table/finops-audit-trail"
+        },
+        {
+            "Sid": "SecretsManagerGetSlackSecret",
+            "Effect": "Allow",
+            "Action": "secretsmanager:GetSecretValue",
+            "Resource": "arn:aws:secretsmanager:ap-southeast-1:*:secret:slack-signature-signing-secret-*"
+        }
+    ]
+}
+```
+
+#### C. Role: `tf-2-cdo-03-ai-engine-role` (ECS Fargate AI Engine Service Role)
+Role này được gán cho các ECS Task chạy AI Engine trong Private Subnet của VPC. Nó cho phép AI Engine tải các mô hình cấu hình, ghi nhận kết quả phân tích đến API Gateway Private và gọi dịch vụ Amazon Bedrock để suy diễn AI.
+
+IAM Policy chi tiết gắn kèm với Role này:
+
+```json
+{
+    "Version": "2012-10-17",
+    "Statement": [
+        {
+            "Sid": "BedrockInferenceAccess",
+            "Effect": "Allow",
+            "Action": [
+                "bedrock:InvokeModel",
+                "bedrock:InvokeModelWithResponseStream"
+            ],
+            "Resource": [
+                "arn:aws:bedrock:ap-southeast-1::foundation-model/anthropic.claude-3-5-sonnet-*"
+            ]
+        },
+        {
+            "Sid": "APIGatewayExecuteAccess",
+            "Effect": "Allow",
+            "Action": "execute-api:Invoke",
+            "Resource": "arn:aws:execute-api:ap-southeast-1:*:*/*/POST/anomalies"
+        },
+        {
+            "Sid": "KMSKeyAccess",
+            "Effect": "Allow",
+            "Action": [
+                "kms:Decrypt",
+                "kms:GenerateDataKey"
+            ],
+            "Resource": "arn:aws:kms:ap-southeast-1:*:key/tf-2-cdo-03-kms-key"
+        }
+    ]
+}
+```
+
+#### D. Ràng buộc an toàn cốt lõi (Boundary Enforcement Policy tại Dev Account)
+Để bảo vệ an toàn và ngăn chặn các hành động phá hoại, IAM Role `FinOpsContainmentRole` tại tài khoản Dev cấu hình giới hạn cứng:
+1.  **Cấm tuyệt đối hành động Terminate/Delete tài nguyên:** Chỉ cho phép các hành động `StopInstances`, `StopDBInstance`, `StopNotebookInstance`. Không gán các quyền `TerminateInstances` hoặc `DeleteDBInstance`.
+2.  **Chỉ can thiệp trên môi trường Sandbox/Dev:** Thao tác stop bắt buộc đi kèm điều kiện kiểm tra Tag:
+    ```json
+    "Condition": {
+        "StringEquals": {
+            "ec2:ResourceTag/Environment": "sandbox"
+        }
+    }
+    ```
+
+---
+
+## 3. Secrets Management (Quản lý thông tin bí mật)
+
+Để tránh rò rỉ thông tin đăng nhập, token bảo mật và các khóa API nhạy cảm, toàn bộ bí mật được quản lý tập trung và tiêm (inject) động vào ứng dụng vào thời điểm runtime.
+
+### 3.1 Secrets Inventory (Danh mục bí mật)
+
+| Secret Name | Storage Service | Rotation Cadence | Accessed By | Justification |
+|---|---|---|---|---|
+| `/tf-2/cdo-03/slack/webhook` | AWS Systems Manager (SSM) Parameter Store (SecureString) | Thay đổi thủ công khi cần | Lambda Alert Processor | Webhook URL dùng để gửi cảnh báo Block Kit đến kênh Slack của đội Tài chính/Kỹ thuật. |
+| `tf-2-cdo-03-db-credentials` | AWS Secrets Manager | 30 ngày tự động | ECS Fargate AI Engine | Thông tin tài khoản admin để AI Engine kết nối cơ sở dữ liệu lưu baseline cấu hình chi phí. |
+| `slack-signature-signing-secret` | AWS Secrets Manager | Thay đổi thủ công khi cần | Lambda Delete Resource | Dùng để xác thực yêu cầu gửi từ Slack (Slack Signature Verification) nhằm chống giả mạo nút Approve/Reject. |
+
+### 3.2 Secrets Rotation and Retrieval Mechanism (Cơ chế xoay vòng và truy xuất thông tin mật)
+
+Để đảm bảo các thông tin mật không bị lộ lọt và tuân thủ chuẩn SOC2:
+*   **Truy xuất Runtime (Runtime Retrieval):** Các container chạy trên ECS Fargate và các hàm Lambda không được lưu trữ cứng thông tin bí mật trong biến môi trường hoặc mã nguồn. Thay vào đó, chúng gọi trực tiếp đến AWS Secrets Manager hoặc Systems Manager Parameter Store tại thời điểm khởi chạy hoặc thực thi (Runtime).
+*   **Cơ chế lưu tạm (Caching):** Để giảm thiểu số lượng cuộc gọi API (giảm chi phí và tránh bị rate limit từ AWS API), các ứng dụng triển khai cơ chế Caching cục bộ cho các token bí mật với thời gian sống (TTL) là 5 phút. Sau 5 phút, ứng dụng sẽ thực hiện gọi lại Secrets Manager để lấy giá trị mới nhất.
+*   **Tự động xoay vòng (Automated Rotation):** Khóa kết nối cơ sở dữ liệu `tf-2-cdo-03-db-credentials` trong Secrets Manager được cấu hình tự động xoay vòng mỗi 30 ngày thông qua một AWS Lambda Rotation Function. Hàm này thực hiện:
+    1. Tạo một mật khẩu mới cho database user.
+    2. Cập nhật mật khẩu mới vào Amazon RDS (hoặc DynamoDB nếu cần).
+    3. Thử nghiệm kết nối với mật khẩu mới.
+    4. Chuyển đổi trạng thái mật khẩu mới thành Active trong Secrets Manager.
+    5. Hủy kích hoạt mật khẩu cũ.
+
+---
+
+## 4. Encryption (Mã hóa dữ liệu)
+
+Chúng tôi triển khai mã hóa toàn diện dữ liệu cả khi lưu trữ (At rest) và khi truyền truyền trên mạng (In transit).
+
+### 4.1 Encryption at Rest (Mã hóa dữ liệu lưu trữ)
+
+Để đảm bảo tính độc lập và kiểm soát quyền truy cập chặt chẽ, chúng tôi sử dụng khóa KMS do khách hàng quản lý (Customer Managed Key - CMK) thay vì khóa mặc định của AWS (AWS Managed Key).
+
+| Data Store | AWS Service | Encryption Method | KMS Key Used | SOC2 Compliance Note |
+|---|---|---|---|---|
+| **Audit Log Table** | Amazon DynamoDB | KMS Server-Side Encryption | `tf-2-cdo-03-kms-key` | Dữ liệu log hành động ngăn chặn được mã hóa trước khi ghi xuống đĩa cứng vật lý của AWS. |
+| **Athena Query Results** | Amazon S3 | Server-Side Encryption (SSE-KMS) | `tf-2-cdo-03-kms-key` | Kết quả truy vấn tạm của Athena trên S3 được mã hóa tự động và tự xóa sau 7 ngày qua S3 Lifecycle Policy. |
+| **Billing Reports** | Amazon S3 | SSE-KMS với Object Lock | `tf-2-cdo-03-kms-key` | Bật tính năng Object Lock ở chế độ Compliance trong 90 ngày để chống sửa đổi/xóa log CUR thô. |
+
+### 4.2 Encryption in Transit (Mã hóa dữ liệu truyền tải)
+
+*   **HTTPS/TLS 1.2+ Only:** Toàn bộ các cuộc gọi API giữa các thành phần bắt buộc phải sử dụng giao thức HTTPS với phiên bản TLS tối thiểu là 1.2.
+*   **VPC Endpoint Private Path:** Dữ liệu CUR từ S3 truyền qua Athena và Lambda hoàn toàn đi qua đường truyền nội bộ riêng tư của AWS thông qua Gateway Endpoint, loại bỏ hoàn toàn việc truyền gói tin qua Internet công cộng.
+
+---
+
+## 5. Audit Logging (Nhật ký kiểm toán)
+
+Nhật ký kiểm toán chi tiết giúp doanh nghiệp có khả năng truy vết nguồn gốc (non-repudiation) cho bất kỳ hành động can thiệp hạ tầng nào.
+
+### 5.1 Cấu trúc bản ghi nhật ký kiểm toán (DynamoDB Schema)
+
+Mỗi khi Lambda thực hiện hành động ngăn chặn hoặc cập nhật trạng thái, một bản ghi chi tiết dạng JSON sẽ được đẩy vào bảng DynamoDB `finops-audit-trail` với cấu trúc chuẩn sau:
+
+```json
+{
+    "IdempotencyKey": "eb_cron_run_20260624T000000Z",
+    "Timestamp": "2026-06-24T00:01:15Z",
+    "Squad": "squad-data-science",
+    "Service": "AmazonRDS",
+    "ResourceID": "arn:aws:rds:ap-southeast-1:123456789012:db:db-staging-orphan-01",
+    "CostSpike": 400.0,
+    "Confidence": 0.92,
+    "AnomalyType": "runaway_usage",
+    "ActionTaken": "AUTO_STOPPED",
+    "ContainmentDetails": "Successfully stopped RDS instance db-staging-orphan-01 and added tag FinOps_Action=Auto_Stopped",
+    "Actor": "aws-lambda-delete-resource-role",
+    "RollbackStatus": "PENDING"
+}
+```
+
+### 5.2 Idempotency Check and Deduplication Flow (Cơ chế kiểm tra trùng lặp và đối soát)
+
+Do hệ thống chạy batch định kỳ được kích hoạt bởi EventBridge, có rủi ro là một chu kỳ quét có thể bị kích hoạt trùng lặp do cơ chế retry hoặc lỗi từ hạ tầng AWS (At-least-once delivery). Để chống trùng lặp dữ liệu:
+*   **Tạo IdempotencyKey:** Lambda Orchestrator tạo ra một `IdempotencyKey` duy nhất cho mỗi lượt quét dựa trên định dạng: `eb_cron_run_[YYYYMMDD]T[HH]0000Z` (ví dụ: `eb_cron_run_20260624T000000Z`).
+*   **Kiểm tra trùng lặp trên DynamoDB:** Trước khi bắt đầu thực hiện truy vấn Athena và gửi dữ liệu cho AI Engine, Orchestrator sẽ thử thực hiện ghi một bản ghi ghi nhận trạng thái khởi chạy (`STATUS=INITIALIZED`) vào bảng DynamoDB `finops-audit-trail`.
+*   **Sử dụng Conditional Write:** Lệnh ghi sử dụng điều kiện `attribute_not_exists(IdempotencyKey)`. Nếu bản ghi đã tồn tại (tức lượt quét cho chu kỳ này đã hoặc đang được xử lý), DynamoDB sẽ trả về lỗi `ConditionalCheckFailedException`. Orchestrator sẽ phát hiện lỗi này, ghi log cảnh báo trùng lặp và dừng thực thi một cách an toàn mà không phát sinh thêm chi phí phân tích AI hay gửi cảnh báo Slack thừa.
+
+---
+
+## 6. Container & ECS Fargate Security (An ninh Container)
+
+Chúng tôi bảo đảm tính an toàn cho môi trường container chạy AI Engine trên ECS Fargate:
+
+1.  **Image Vulnerability Scanning (Quét lỗ hổng Image):** Tích hợp công cụ quét image tự động của AWS ECR (quét khi push image). Toàn bộ các lỗ hổng mức độ **CRITICAL** bắt buộc phải bằng 0 và lỗ hổng mức độ **HIGH** phải nhỏ hơn hoặc bằng 3 kèm tài liệu giải trình giảm thiểu rủi ro thì mới được phép deploy lên Fargate.
+2.  **Read-Only Root Filesystem (Hệ thống tệp chỉ đọc):** Cấu hình tác vụ Fargate chạy với phân vùng root ở chế độ chỉ đọc nhằm ngăn chặn mã độc ghi đè file hệ thống:
+    ```json
+    "readonlyRootFilesystem": true
+    ```
+3.  **Chặn đặc quyền tối cao (Run As Non-Root):** Cấu hình Dockerfile của AI Engine chạy dưới quyền user không phải root (ví dụ: gán `USER appuser` trong Dockerfile) và tắt quyền hạn leo thang trong task definition.
+
+---
+
+## 7. Compliance Touchpoints (Bản đồ tuân thủ chuẩn SOC2 Type II)
+
+Để hỗ trợ đắc lực cho CFO trong việc kiểm toán doanh nghiệp, chúng tôi ánh xạ các thành phần hạ tầng của dự án tới các kiểm soát (controls) của tiêu chuẩn bảo mật SOC2 Type II:
+
+| Kiểm soát SOC2 | Yêu cầu kiểm soát | Giải pháp đáp ứng của FinOps Watch |
 |---|---|---|
-| `tf-<N>-ai-engine-task-role` | ECS task / Lambda | `bedrock:InvokeModel`, `secretsmanager:GetSecretValue` (specific ARN), `s3:PutObject` (audit bucket only) |
-| `tf-<N>-platform-deploy-role` | CI/CD pipeline | ECS deploy, ECR push, CloudFormation deploy. KHÔNG có `iam:*`, `s3:Delete*` |
-| `tf-<N>-readonly-role` | Mentor review / debug | CloudWatch logs read, ECS describe, S3 GetObject |
+| **CC6.1 (Logical Access)** | Hạn chế quyền truy cập logic vào hệ thống, dữ liệu chỉ gán cho người có thẩm quyền. | * Áp dụng IAM Least Privilege cho Lambda.<br>* Bắt buộc xác thực chữ ký (Slack Signature Verification) trước khi thực hiện Approve hành động ngăn chặn qua Slack. |
+| **CC6.3 (Data Transmission)** | Bảo vệ dữ liệu truyền tải chống nghe lén và sửa đổi. | * 100% dữ liệu truyền qua HTTPS/TLS 1.2+.<br>* Sử dụng VPC Gateway Endpoint để truyền file CUR nội bộ, không qua Internet. |
+| **CC7.2 (System Monitoring)** | Giám sát hạ tầng để phát hiện các hành vi bất thường hoặc lỗ hổng. | * Tích hợp AI Engine phân tích dữ liệu CUR liên tục.<br>* Cấu hình CloudWatch Alarm giám sát lỗi của Lambda Orchestrator. |
+| **CC8.1 (Change Management)** | Quản lý thay đổi hạ tầng có phê duyệt và kiểm tra vết. | * Toàn bộ hạ tầng VPC, Lambda, DynamoDB được định nghĩa 100% bằng Terraform (IaC).<br>* Mọi thay đổi phải đi qua Pull Request trên GitHub, chạy CI tự động và lưu lịch sử Git. |
 
-### 2.2 K8s RBAC (nếu CDO chọn EKS angle)
+---
 
-| Role | Subject | Verbs | Resources |
+## 8. Threat Modeling & Risk Registry (Mô hình hóa mối đe dọa và quản lý rủi ro)
+
+Để đảm bảo hệ thống FinOps Watch có khả năng chống chịu trước các cuộc tấn công mạng phổ biến và bảo vệ tuyệt đối hạ tầng multi-account của doanh nghiệp, chúng tôi thực hiện mô hình hóa mối đe dọa theo tiêu chuẩn STRIDE và đề xuất các biện pháp giảm thiểu tương ứng:
+
+| Loại mối đe dọa (STRIDE) | Mô tả chi tiết mối đe dọa | Tác động đến hệ thống | Biện pháp giảm thiểu kiến trúc (Mitigation) |
 |---|---|---|---|
-| `developer` | dev group | get/list/watch | pods, services, configmaps |
-| `sre` | sre group | * | * trong namespace `app` (không `kube-system`) |
-| `viewer` | external auditor | get/list | tất cả (read-only) |
-
-### 2.3 Cross-account Access
-
-<!-- Nếu task force account khác với platform account, ghi rõ assume role pattern. -->
+| **Spoofing (Giả mạo)** | Kẻ tấn công giả mạo Slack Server gửi callback HTTP POST giả đến Delete Resource Lambda URL nhằm tắt các tài nguyên quan trọng trên AWS. | Ngừng hoạt động các tài nguyên sản xuất (mặc dù có chốt chặn môi trường), gây gián đoạn dịch vụ nghiêm trọng. | Thực hiện **Slack Signature Verification** bắt buộc bằng cách băm SHA256 payload với Slack Signing Secret lấy từ Secrets Manager. Mọi request không khớp chữ ký đều bị từ chối với mã lỗi 401. |
+| **Tampering (Sửa đổi dữ liệu)** | Kẻ tấn công sửa đổi kết quả phân tích bất thường trên đường truyền từ ECS Fargate đến API Gateway hoặc thay đổi log hóa đơn CUR trên S3. | Làm sai lệch báo cáo tài chính của CFO, bỏ lọt các sự cố rò rỉ chi phí lớn hoặc kích hoạt ngăn chặn sai. | * Mã hóa TLS 1.2+ toàn bộ luồng truyền dữ liệu.<br>* Sử dụng VPC Gateway Endpoint để cô lập hoàn toàn traffic S3.<br>* Bật **S3 Object Lock** ở chế độ Compliance trong 90 ngày để chống sửa đổi/xóa tệp tin CUR thô. |
+| **Repudiation (Chối bỏ)** | Một kỹ sư thực hiện hành động ngăn chặn hoặc hoàn tác tài nguyên qua Slack nhưng chối bỏ trách nhiệm, hệ thống không lưu vết người thực thi. | Khó khăn khi kiểm toán bảo mật SOC2, không xác định được trách nhiệm khi có sự cố hạ tầng xảy ra. | Hệ thống bắt buộc ghi nhật ký kiểm toán (Audit Trail) vào DynamoDB ghi rõ trường `Actor` (IAM Role/Slack User ID), mã hóa KMS và lưu trữ vĩnh viễn (hoặc TTL 90 ngày) không thể xóa sửa bởi người dùng thông thường. |
+| **Information Disclosure (Lộ thông tin)** | Dữ liệu chi phí nhạy cảm của doanh nghiệp bị rò rỉ ra internet thông qua log CloudWatch hoặc các tệp kết quả Athena lưu trên S3. | Lộ lọt thông tin tài chính mật của doanh nghiệp, vi phạm chính sách bảo mật thông tin nội bộ. | * Mã hóa toàn bộ S3 Bucket và DynamoDB Audit Trail bằng Customer Managed Key (CMK) với chính sách IAM nghiêm ngặt.<br>* Cấu hình S3 Lifecycle Policy tự động dọn dẹp các tệp kết quả Athena tạm thời sau 7 ngày. |
+| **Elevation of Privilege (Leo thang đặc quyền)** | Kẻ tấn công lợi dụng Lambda Delete Resource để assume role có quyền quản trị cao nhằm tạo mới hoặc xóa tài nguyên ngoài phạm vi FinOps. | Chiếm đoạt tài khoản AWS, tạo tài nguyên đào tiền ảo hoặc xóa toàn bộ database. | Áp dụng chính sách **IAM Permission Boundary** trên IAM Role của Dev Account. Chỉ cho phép các API `Stop` tài nguyên, cấm tuyệt đối các hành vi `Delete` hay `Terminate` và chỉ giới hạn trên các tài nguyên có tag `Environment=sandbox`. |
 
 ---
 
-## 3. Secrets Management
+## 9. Related documents (Tài liệu liên quan)
 
-### 3.1 Secrets Inventory
-
-| Secret | Storage | Rotation | Accessed by |
-|---|---|---|---|
-| `BEDROCK_API_KEY` | Secrets Manager `tf-<N>/ai-engine/bedrock` | manual (no rotation) | ai-engine task role |
-| `DB_CREDENTIALS` | Secrets Manager `tf-<N>/platform/db` | 30 days auto | app-sg |
-| `WEBHOOK_SIGNING_KEY` | Secrets Manager `tf-<N>/platform/webhook` | manual | alert ingestor |
-
-### 3.2 Inject Pattern
-
-<!-- ECS task definition? Kubernetes External Secrets Operator? Env var via Init container? -->
-
-- ECS: secret reference trong task definition `valueFrom: arn:...`
-- K8s: External Secrets Operator → K8s Secret → env var
-
-### 3.3 Anti-leak Controls
-
-- Secrets KHÔNG commit Git (gitleaks scan trong CI).
-- Container image không bake credential (Dockerfile review).
-- Application log redact pattern (regex `Bearer.*` → `[REDACTED]`).
-
----
-
-## 4. Encryption
-
-### 4.1 At Rest
-
-| Data | Storage | KMS key | Notes |
-|---|---|---|---|
-| Audit log | S3 bucket `tf-<N>-audit` | `tf-<N>-audit-cmk` (CMK) | Object Lock 90 ngày |
-| Application data | RDS/DynamoDB | AWS-managed `aws/rds`, `aws/dynamodb` | Encryption tại table level |
-| EBS volume | ECS host | AWS-managed | Default encryption ON |
-
-### 4.2 In Transit
-
-- ALB listener: TLS 1.2+ only (cipher policy `ELBSecurityPolicy-TLS13-1-2-2021-06`).
-- Internal service-to-service: TLS via service mesh hoặc bearer token over HTTPS (mTLS = Phase 2).
-- Bedrock invocation: HTTPS via VPC endpoint.
-
-### 4.3 Key Management
-
-- CMK rotation: enabled, 1 year cadence.
-- Key policy: only allow `tf-<N>-*-role` access, deny everyone else.
-- KMS audit: CloudTrail data event ON cho audit CMK.
-
----
-
-## 5. Audit Logging
-
-### 5.1 What to Log
-
-- **AI engine decision**: every `/v1/*` call, fields: timestamp, tenant_id, correlation_id, input hash, output, confidence, model version, latency.
-- **Infrastructure change**: CloudTrail management events (Terraform apply, ECS service update).
-- **K8s API**: audit log enabled (advanced) hoặc audit-policy basic (only mutations).
-- **Application error**: structured log với correlation_id để trace cross-service.
-
-### 5.2 Storage + Retention
-
-| Log type | Storage | Retention | Query interface |
-|---|---|---|---|
-| AI decision audit | S3 Object Lock + Athena | 90 ngày hot, 1 năm cold | Athena SQL |
-| CloudTrail | S3 + CloudTrail Lake | 90 ngày | CloudTrail console |
-| Application log | CloudWatch Logs | 14 ngày | Logs Insights |
-| K8s audit | CloudWatch Logs hoặc S3 | 30 ngày | Logs Insights |
-
-### 5.3 PII Handling (basic)
-
-- Schema whitelist: chỉ accept field đã defined trong telemetry contract.
-- Redaction at ingest: regex pattern cho email, phone, credit card → `[REDACTED]`.
-- 1 unit test demo redaction working là đủ cho capstone.
-
----
-
-## 6. Container & K8s Security (chỉ áp dụng nếu CDO chọn K8s angle)
-
-- Image scan: Trivy trong CI, fail-on HIGH/CRITICAL CVE.
-- Image signing: Cosign sign trong CI, admission webhook verify (Phase 2 nếu chưa kịp).
-- Pod Security Standard: `restricted` profile cho namespace `app`.
-- NetworkPolicy: deny-all default + explicit allow per service.
-- IRSA cho service account thay vì static AWS credential trong pod.
-
----
-
-## 7. Compliance Touchpoints
-
-<!-- Ngắn gọn. Capstone không phải compliance audit. -->
-
-| Standard | Relevant controls (capstone scope) |
-|---|---|
-| SOC2 Type II | CC6.1 (logical access via IAM), CC7.2 (system monitoring via CloudWatch), CC8.1 (change management via Git + CI/CD) |
-| GDPR | Article 32 (security of processing): encryption at rest + in transit, access control |
-| PCI-DSS | Out of scope cho capstone (no card data) |
-
-Document mapping ở level "control → AWS service được dùng" là đủ. Không cần evidence per-control như audit thật.
-
----
-
-## 8. Open Questions
-
-<!-- Câu hỏi security thực sự ambiguous - phải decide nhưng chưa đủ data. -->
-
-- <Q1: ...>
-- <Q2: ...>
-
----
-
-## Related documents
-
-- `02_infra_design.md` - infrastructure layout (network diagram source of truth)
-- `04_deployment_design.md` - CI/CD pipeline security gates
-- `08_adrs.md` - ADR cho key security decisions
+*   [02_infra_design.md](file:///Users/enma/Downloads/Coding/Cloud_Engineer/Unitled/capstone-p/capstone/tf-2/cdo-03/docs/02_infra_design.md) - Sơ đồ mạng vật lý và phân bổ tài nguyên.
+*   [08_adrs.md](file:///Users/enma/Downloads/Coding/Cloud_Engineer/Unitled/capstone-p/capstone/tf-2/cdo-03/docs/08_adrs.md) - Các quyết định kiến trúc quan trọng làm cơ sở cho thiết kế bảo mật này (chọn DynamoDB và Slack ChatOps).
