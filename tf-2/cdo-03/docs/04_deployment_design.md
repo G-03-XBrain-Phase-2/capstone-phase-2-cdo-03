@@ -113,7 +113,7 @@ Thay vào đó, nguyên lý GitOps được áp dụng cho hạ tầng thông qu
 
 ## 5. Phân tách môi trường (Environment Separation)
 
-Để bảo vệ môi trường sản xuất (Production) tuyệt đối an toàn khỏi các thử nghiệm, chúng tôi cách ly hoàn toàn 3 môi trường:
+Chúng tôi phân tách hoàn toàn 3 môi trường:
 
 | Tên môi trường | Mục đích sử dụng | AWS Account sử dụng | Tự động triển khai (Auto-deploy) |
 |---|---|---|---|
@@ -121,11 +121,17 @@ Thay vào đó, nguyên lý GitOps được áp dụng cho hạ tầng thông qu
 | **Staging** | Tích hợp E2E giữa AI Engine thật và Platform trước khi lên sản xuất. | `Staging-Account` | Tự động deploy khi PR được merge vào nhánh `develop`. |
 | **Production** | Giám sát chi phí thật của công ty. Tuyệt đối chặn các hành vi tự động stop tài nguyên. | `Production-Account` | Merge vào nhánh `main`. Yêu cầu chạy phê duyệt thủ công (Terraform Apply Gate) sau khi kiểm tra Plan thành công. |
 
+### 5.1 Cơ chế khóa ngân sách lỗi (Error Budget Lock - Trạng thái LOCKED)
+
+Khi hệ thống AI Engine gửi phản hồi có trạng thái `LOCKED` (do tenant vượt quá ngân sách lỗi cho phép - Error Budget):
+*   **Nguyên tắc an toàn:** Tuyệt đối không tự động thay đổi IAM Policy hoặc Permission Boundary ở runtime (tránh rủi ro lỗi cấu hình bảo mật và vi phạm quy tắc cứng của Capstone).
+*   **Cơ chế hoạt động:** CDO Platform thực hiện tự động chặn việc gọi thực thi lệnh can thiệp (Safe Containment) thông qua **kiểm tra logic ở mức code ứng dụng (logical checks ở mức application code)** bên trong Lambda Delete Resource. Khi nhận được yêu cầu can thiệp từ Slack, Lambda sẽ kiểm tra trạng thái khóa của tenant từ DynamoDB. Nếu trạng thái là `LOCKED`, Lambda sẽ từ chối gọi API AWS (`boto3`) để dừng tài nguyên thực tế và tự động chuyển sang chế độ chỉ ghi nhận thông tin mô phỏng (Dry-Run Mode) với kết quả `DRY_RUN_SUCCESS`.
+
 ---
 
 ## 6. Quản lý thông tin mật trong Pipeline (Secrets in Pipeline)
-*   **Không lưu trữ khóa tĩnh:** Pipeline CI/CD trên GitHub Actions kết nối với AWS thông qua cơ chế **OIDC (OpenID Connect)**. GitHub sẽ assume một IAM Role tạm thời có thời hạn ngắn (Short-lived session) để thực hiện deploy, loại bỏ hoàn toàn việc lưu trữ các khóa AWS Access Key và Secret Access Key tĩnh trong phần Settings của GitHub.
-*   **Quét rò rỉ (Secrets Scanning):** Tích hợp công cụ `gitleaks` quét toàn bộ lịch sử commit trong PR để phát hiện và ngăn chặn kịp thời việc vô tình push private key hoặc token Slack lên repository.
+*   **Không lưu trữ khóa tĩnh:** Pipeline CI/CD trên GitHub Actions kết nối với AWS thông qua cơ chế **OIDC (OpenID Connect)**. GitHub sẽ assume một IAM Role tạm thời có thời hạn ngắn (Short-lived session) để thực hiện deploy, loại bỏ việc lưu trữ AWS Access Key/Secret Key tĩnh trên GitHub.
+*   **Quét rò rỉ (Secrets Scanning):** Tích hợp công cụ `gitleaks` quét lịch sử commit PR để phát hiện và ngăn chặn việc vô tình đẩy khóa bảo mật hoặc token Slack lên repo.
 
 ---
 

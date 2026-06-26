@@ -338,7 +338,9 @@ Mỗi khi Lambda thực hiện hành động ngăn chặn (hoặc mô phỏng �
 
 ```json
 {
-    "IdempotencyKey": "eb_cron_run_20260624T000000Z",
+    "IdempotencyKey": "squad-data-science:202606:detect",
+    "AuditID": "d3b07384-d113-4ec6-a5af-720c242e2739",
+    "AnomalyID": "ANM-2026-0624A",
     "Timestamp": "2026-06-24T00:01:15Z",
     "Squad": "squad-data-science",
     "Service": "AmazonRDS",
@@ -379,7 +381,7 @@ Mỗi khi Lambda thực hiện hành động ngăn chặn (hoặc mô phỏng �
 ### 5.2 Idempotency Check and Deduplication Flow (Cơ chế kiểm tra trùng lặp và đối soát)
 
 Do hệ thống chạy batch định kỳ được kích hoạt bởi EventBridge, có rủi ro là một chu kỳ quét có thể bị kích hoạt trùng lặp do cơ chế retry hoặc lỗi từ hạ tầng AWS (At-least-once delivery). Để chống trùng lặp dữ liệu:
-*   **Tạo IdempotencyKey:** Lambda Orchestrator tạo ra một `IdempotencyKey` duy nhất cho mỗi lượt quét dựa trên định dạng: `eb_cron_run_[YYYYMMDD]T[HH]0000Z` (ví dụ: `eb_cron_run_20260624T000000Z`).
+*   **Tạo IdempotencyKey:** Lambda Orchestrator tạo ra một `IdempotencyKey` duy nhất cho mỗi lượt quét dựa trên định dạng: `{tenant_id}:{billing_period_date}:{step}` (ví dụ: `squad-data-science:202606:detect`), bắt buộc sử dụng các hậu tố đại diện tương ứng cho từng bước của pipeline (`:detect`, `:decide`, `:verify`) để tránh trùng lặp và xung đột cache.
 *   **Kiểm tra trùng lặp trên DynamoDB:** Trước khi bắt đầu thực hiện truy vấn Athena và gửi dữ liệu cho AI Engine, Orchestrator sẽ thử thực hiện ghi một bản ghi ghi nhận trạng thái khởi chạy (`STATUS=INITIALIZED`) vào bảng DynamoDB `finops-audit-trail`.
 *   **Sử dụng Conditional Write:** Lệnh ghi sử dụng điều kiện `attribute_not_exists(IdempotencyKey)`. Nếu bản ghi đã tồn tại (tức lượt quét cho chu kỳ này đã hoặc đang được xử lý), DynamoDB sẽ trả về lỗi `ConditionalCheckFailedException`. Orchestrator sẽ phát hiện lỗi này, ghi log cảnh báo trùng lặp và dừng thực thi một cách an toàn mà không phát sinh thêm chi phí phân tích AI hay gửi cảnh báo Slack thừa.
 

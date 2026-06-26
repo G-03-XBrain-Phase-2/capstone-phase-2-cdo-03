@@ -13,11 +13,10 @@ Tài liệu này đặc tả chi tiết thiết kế hạ tầng (Infrastructure
 ### Các luồng hoạt động chính trong hệ thống (Main Operational Flows)
 
 1. **Luồng 1: Định kỳ quét chi phí và gọi AI Engine (Scheduled Batch Analysis Flow):**
-   - Amazon EventBridge định kỳ kích hoạt Lambda Orchestrator (nằm trong VPC).
-   - Lambda Orchestrator thực hiện truy vấn dữ liệu chi tiêu thô (CUR) từ S3 Bucket `company-cdo-200000000012-telemetry` thông qua Amazon Athena và Amazon S3 (giao tiếp nội bộ an toàn bằng cách đi qua VPC Endpoints). Đồng thời, Orchestrator truy vấn CloudWatch Metric Data (RequestCount từ ALB/CloudFront) để lấy dữ liệu `traffic_volume` của 24 giờ qua phục vụ lập dữ liệu `business_context` bắt buộc.
-   - **Cơ chế Fallback khi CUR bị trễ (>36h):** Nếu dữ liệu CUR chưa sẵn sàng, Orchestrator tự động gọi API Cost Explorer (daily CE API) để lấy dữ liệu 30 ngày gần nhất làm phương án dự phòng, xác định các tài nguyên thiếu (`missing_resources`) và khoảng chênh lệch chi phí (`current_ce_cost_gap_usd`), đồng thời bật cờ `telemetry_delay_event = true` trong payload.
-   - Sau khi tổng hợp xong dữ liệu đầu vào (gồm CUR, hiệu năng CloudWatch và ngữ cảnh doanh nghiệp), Lambda Orchestrator gửi yêu cầu phân tích `POST /v1/detect` qua HTTP POST tới Internal Application Load Balancer (ALB).
-   - Internal ALB thực hiện cân bằng tải và định tuyến cuộc gọi đến các container của AI Engine chạy trên ECS Fargate nằm trong các Private Subnets của hai Availability Zones (`ap-southeast-1a` và `ap-southeast-1b`).
+   - Amazon EventBridge định kỳ kích hoạt **Lambda Orchestrator** (nằm trong VPC) để điều phối quy trình phân tích batch hàng ngày.
+   - Lambda Orchestrator thực hiện truy vấn dữ liệu CUR nén từ S3 bucket `company-cdo-{account_id}-telemetry` thông qua Athena và lấy thông tin hiệu năng `traffic_volume` 24 giờ qua từ CloudWatch.
+   - **Cơ chế Fallback khi CUR trễ (>36h):** Orchestrator tự động gọi API Cost Explorer lấy dữ liệu dự phòng, xác định các tài nguyên thiếu (`missing_resources`) và đặt cờ `telemetry_delay_event = true`.
+   - Lambda Orchestrator gửi HTTP POST đồng bộ với payload chứa `S3_POINTER` (chỉ gửi con trỏ URI S3 thay vì embed toàn bộ dữ liệu CUR thô trực tiếp để tối ưu hóa dung lượng truyền tải và tránh timeout) qua Internal ALB tới AI Engine trên ECS Fargate (Private Subnets) tại endpoint `/v1/detect` (yêu cầu SLO p99 < 300ms).
 2. **Luồng 2: Phản hồi bất thường và gửi cảnh báo bất đồng bộ (Asynchronous Anomaly & Alerting Flow):**
    - Sau khi AI Engine trên ECS Fargate phân tích xong dữ liệu, nếu phát hiện bất thường, nó sẽ gửi kết quả bằng HTTP POST đến API Gateway Private (thông qua VPC Endpoint execute-api nội bộ).
    - API Gateway sử dụng cơ chế tích hợp trực tiếp (AWS Service Integration) để đẩy thẳng kết quả phân tích vào hàng đợi tin nhắn SQS Queue.
@@ -39,7 +38,7 @@ Tài liệu này đặc tả chi tiết thiết kế hạ tầng (Infrastructure
 |---|---|---|---|
 | Compute | AWS Lambda & Amazon ECS Fargate | Lambda dùng cho Batch Orchestration và Alert Processing để tối ưu hóa chi phí chạy rỗng (pay-per-use). ECS Fargate host AI Engine nhằm cô lập hoàn toàn môi trường phân tích dữ liệu, tự động co giãn. | $0.169 / tenant / tháng |
 | API entry | Amazon API Gateway (Private) & Internal ALB | API Gateway làm cổng tiếp nhận kết quả phân tích từ ECS đẩy vào SQS. Internal ALB chịu trách nhiệm cân bằng tải và định tuyến traffic từ Lambda Orchestrator vào các ECS Task ở 2 AZs. | $0.374 / tenant / tháng |
-| Database | Amazon DynamoDB | Lưu trữ Audit Trail (bảng `finops-audit-trail`), bộ đệm hoàn tác (`finops-rollback-cache`), bảng bộ nhớ đệm chống trùng lặp (`finops-idempotency-{env}`) và kho lưu trữ đặc trưng (`finops-feature-store-{env}`). Hỗ trợ mã hóa KMS, phân tách dữ liệu và tự động dọn dẹp log cũ bằng cơ chế TTL. | $0.002 / tenant / tháng |
+| Database | Amazon DynamoDB | Lưu trữ Audit Trail (bảng `finops-audit-trail`), bộ đệm hoàn tác `finops-rollback-cache` (lưu trữ các lệnh hoàn tác được đánh khóa phân tách theo `anomaly_id`), bảng bộ nhớ đệm chống trùng lặp (`finops-idempotency-{env}`) và kho lưu trữ đặc trưng (`finops-feature-store-{env}`). Hỗ trợ mã hóa KMS và cơ chế TTL. | $0.002 / tenant / tháng |
 | Storage | Amazon S3 | Lưu trữ dữ liệu hóa đơn thô (S3 bucket `company-cdo-200000000012-telemetry`) phục vụ Athena, lưu trữ rollback-cache dự phòng và artifact model cho AI Engine. | $0.001 / tenant / tháng |
 | Event bus | Amazon EventBridge & Amazon SQS | EventBridge kích hoạt cron schedule chạy batch. SQS gồm hàng đợi `finops-anomaly-queue` (nhận alert), `finops-watch-audit` (báo cáo log audit sang AI) và `finops-watch-rollback` (báo cáo hoàn tất rollback). | $0.001 / tenant / tháng |
 | Observability | Amazon QuickSight & Amazon CloudWatch | QuickSight hiển thị chi phí trực quan cho CFO và các phòng ban mà không cần tự vận hành hạ tầng Dashboard. CloudWatch thu thập logs và metrics của container/Lambda. | $0.60 / tenant / tháng |
@@ -50,9 +49,7 @@ Tài liệu này đặc tả chi tiết thiết kế hạ tầng (Infrastructure
 
 ### 3.1 Why this angle?
 
-Nhóm CDO cdo-03 lựa chọn hướng đi **Serverless-First kết hợp Zero-NAT và Bất đồng bộ hóa (Asynchronous Decoupling)**. Lý do chính là tối ưu hóa tối đa chi phí vận hành cố định cho doanh nghiệp trong khi vẫn duy trì chuẩn bảo mật SOC2. 
-
-Việc loại bỏ hoàn toàn NAT Gateway ra khỏi VPC giúp cdo-03 tiết kiệm được ~$32/tháng chi phí duy trì cố định và $0.045/GB phí xử lý dữ liệu. Để kết nối với bên ngoài (Slack), chúng tôi đưa các Lambda gửi cảnh báo và xử lý thao tác (Delete Resource) ra ngoài VPC (Non-VPC) để sử dụng hạ tầng internet công cộng miễn phí của AWS. Đối với lưu lượng nội bộ bên trong VPC, chúng tôi kết nối hoàn toàn thông qua VPC Endpoints an toàn.
+Lựa chọn **Serverless-First kết hợp Zero-NAT và Bất đồng bộ hóa** giúp tối ưu hóa chi phí cố định mà vẫn đảm bảo an toàn SOC2. Loại bỏ NAT Gateway tiết kiệm ~$32/tháng cố định và phí xử lý dữ liệu $0.045/GB. Nhóm đưa các Lambda tương tác bên ngoài (Slack Alert/Callback) ra ngoài VPC để gọi webhook/API trực tiếp hoàn toàn miễn phí, trong khi kết nối nội bộ VPC dùng VPC Endpoints an toàn.
 
 ### 3.2 Vượt trội ở đâu (số liệu)
 
