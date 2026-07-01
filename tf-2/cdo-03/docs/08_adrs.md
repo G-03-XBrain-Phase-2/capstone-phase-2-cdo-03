@@ -1,93 +1,65 @@
-# Architecture Decision Records - CDO cdo-03 · Task Force 2 - FinOps Watch
+# Architecture Decision Records (ADRs) - Task Force 2 - CDO cdo-03
 
-Tài liệu này ghi nhận toàn bộ các quyết định kiến trúc quan trọng (Architecture Decision Records - ADR) được đưa ra bởi nhóm CDO cdo-03 trong quá trình thiết kế và triển khai hệ thống FinOps Watch. Các quyết định này thể hiện tư duy thiết kế, các giải pháp thay thế được cân nhắc và những đánh đổi thực tế nhằm đáp ứng các yêu cầu khắt khe của CFO (Client).
-
----
-
-## 1. Bản đồ trạng thái quyết định (ADR Status Map)
-
-*   **ADR-001: Chọn kiến trúc Serverless-First cho bộ điều phối và công cụ truy vấn** -> **Status: Accepted**
-*   **ADR-002: Chọn Amazon DynamoDB làm kho lưu trữ Audit Trail đạt chuẩn SOC2** -> **Status: Accepted**
-*   **ADR-003: Chọn Slack ChatOps và Block Kit làm Approval Gate và giao diện tương tác khẩn cấp** -> **Status: Accepted**
+Tài liệu này lưu giữ lịch sử các quyết định kiến trúc cốt lõi (ADRs) của hệ thống FinOps Watch do đội CDO cdo-03 triển khai. Các quyết định này đóng vai trò làm nền tảng kỹ thuật định hình cấu trúc hệ thống, đảm bảo tính bền vững, bảo mật và hiệu quả kinh tế.
 
 ---
 
-## 2. Chi tiết các Quyết định Kiến trúc (ADR Details)
+## Trạng thái các quyết định (Status Map)
 
-### ADR-001 - Chọn kiến trúc Serverless-First cho bộ điều phối và công cụ truy vấn
+*   **ADR-001:** Sử dụng kiến trúc Serverless-First cho luồng xử lý và AWS ECS Fargate cho AI Engine -> **Accepted**
+*   **ADR-002:** Sử dụng Amazon DynamoDB làm cơ sở dữ liệu duy nhất cho Audit Trail và cache -> **Accepted**
+*   **ADR-003:** Triển khai cơ chế Slack ChatOps tích hợp trực tiếp để tương tác phê duyệt can thiệp -> **Accepted**
+*   **ADR-004:** Chuyển sang kiến trúc mạng VPC hoàn toàn riêng tư không có NAT Gateway (Zero-NAT / NAT-less VPC via VPC Endpoints) -> **Accepted**
+*   **ADR-005:** Áp dụng cơ chế co giãn theo lịch (Scheduled Auto-Scaling) cho AI Engine trên ECS Fargate -> **Accepted**
+
+---
+
+## Chi tiết các quyết định kiến trúc
+
+### ADR-001 - Lựa chọn Compute Layer cho AI Engine và Orchestration
 
 - **Status**: Accepted
-- **Date**: 2026-06-24
-- **Context**: 
-  Hệ thống FinOps Watch cần tự động thu thập và phân tích dữ liệu chi phí CUR (Cost and Usage Report) từ S3 định kỳ theo chu kỳ chạy batch (12h/24h/48h) và đưa ra cảnh báo hoặc thực thi ngăn chặn. Hệ thống tự nó phải đáp ứng yêu cầu tối ưu hóa chi phí vận hành cực kỳ nghiêm ngặt của CFO (chi phí vận hành hạ tầng FinOps < $5/tenant/tháng) và giảm thiểu tối đa tải vận hành (Ops overhead) cho đội ngũ DevOps chỉ gồm ít thành viên.
-
-- **Decision**: 
-  Quyết định sử dụng kiến trúc **Serverless-First hoàn toàn** cho luồng batch xử lý:
-  1. Sử dụng **Amazon EventBridge Cron** để kích hoạt định kỳ.
-  2. Sử dụng **AWS Lambda** làm bộ điều phối (Orchestrator) chạy mã nguồn Python thực hiện lấy dữ liệu, gọi API phân tích từ AI Engine, gửi cảnh báo Slack và gọi AWS SDK ngăn chặn.
-  3. Sử dụng **Amazon Athena** làm Query Engine truy vấn trực tiếp dữ liệu CUR thô trên Amazon S3 dưới dạng pay-per-query.
-
-- **Consequence**:
-  - **Ưu điểm:**
-    * Chi phí chạy rỗng (cold standby cost) bằng $0 tuyệt đối. Chỉ phát sinh chi phí khi Lambda chạy (pay-per-use tính theo mili-giây) và khi Athena thực thi quét dữ liệu ($5/TB dữ liệu quét). Với tần suất chạy 24 giờ một lần và lượng dữ liệu demo nhỏ, chi phí ước tính chưa tới $0.1/tháng, đáp ứng xuất sắc chỉ tiêu < $5/tenant/tháng.
-    * Không cần quản lý, duy trì hay vá lỗi cho bất kỳ máy chủ ảo nào, giảm thiểu tối đa tải vận hành cho nhóm CDO.
-    * Khả năng tự động scale không giới hạn của AWS Lambda và Amazon Athena đảm bảo hệ thống mở rộng mượt mà khi tăng số lượng tài khoản AWS trong Organizations (> 50 tenants).
-  - **Đánh đổi:**
-    * Giới hạn thời gian chạy (timeout) của AWS Lambda tối đa là 15 phút. Tuy nhiên, do công việc phân tích chi phí định kỳ chỉ chạy trong khoảng vài giây đến dưới 1 phút, giới hạn 15 phút hoàn toàn không ảnh hưởng đến hệ thống.
-    * Độ trễ khởi động nguội (cold start) của Lambda: Gây trễ khoảng 1 -> 3 giây cho lượt chạy đầu tiên. Vì đây là tác vụ chạy batch chạy ngầm định kỳ (asynchronous batch job), độ trễ vài giây này hoàn toàn chấp nhận được và không ảnh hưởng đến trải nghiệm người dùng.
-
-- **Alternatives considered**:
-  - **Option A (Sử dụng Amazon EKS - Kubernetes làm Compute Layer):** Bị loại bỏ do chi phí cố định để duy trì cụm EKS tối thiểu là rất cao (phí Control Plane là $73/tháng, cộng thêm tối thiểu 2 worker nodes để đảm bảo tính sẵn sàng cao mất khoảng $140/tháng). Mức chi phí cố định > $200/tháng này khiến hệ thống vi phạm trực tiếp yêu cầu tối ưu chi phí của CFO, trong khi CPU phần lớn thời gian sẽ ở trạng thái rỗi (idle). Tải vận hành quản lý cụm, nâng cấp phiên bản K8s cũng quá lớn đối với đội ngũ nhỏ.
-  - **Option B (Sử dụng ECS Fargate chạy always-on cho Orchestrator):** Bị loại bỏ vì lãng phí tài nguyên. Bộ điều phối chỉ cần chạy trong vài phút mỗi ngày, việc duy trì một container chạy 24/7 chỉ để đợi trigger từ EventBridge là không tối ưu về mặt tài chính.
+- **Context**: AI Engine đóng gói mô hình học máy phân tích dữ liệu hóa đơn CUR lớn (có thể lên tới 500MB). Việc chạy mô hình AI đòi hỏi môi trường Docker ổn định, không bị giới hạn thời gian chạy (timeout). Ngược lại, luồng điều phối (Orchestration) chỉ chạy một lần mỗi ngày theo chu kỳ 24 giờ và cần tối ưu chi phí rỗng.
+- **Decision**: Sử dụng AWS ECS Fargate làm nền tảng chạy Docker container của AI Engine. Sử dụng AWS Lambda làm công cụ chạy Batch Orchestrator (finops-batch-trigger) và Alert Processor.
+- **Consequence**: Đảm bảo AI Engine chạy ổn định mà không lo ngại giới hạn timeout 15 phút của Lambda, đồng thời tận dụng tính chất pay-per-use của Lambda để giảm chi phí Orchestration về $0 khi không có tải.
+- **Alternatives considered**: Chạy AI Engine hoàn toàn trên AWS Lambda. Bị loại bỏ do rủi ro timeout 15 phút và giới hạn dung lượng bộ nhớ đệm (ephemeral storage) khi xử lý các tệp tin CUR lịch sử lớn của doanh nghiệp.
 
 ---
 
-### ADR-002 - Chọn Amazon DynamoDB làm kho lưu trữ Audit Trail đạt chuẩn SOC2
+### ADR-002 - Lựa chọn Database cho Audit Trail và Cache
 
 - **Status**: Accepted
-- **Date**: 2026-06-24
-- **Context**: 
-  Client yêu cầu toàn bộ các hành động ngăn chặn tài nguyên (Containment Actions) như tự động tắt EC2/RDS Sandbox, gắn tag cảnh báo hoặc rollback phải được lưu lại nhật ký kiểm toán (Audit Trail) chi tiết để phục vụ đối soát và tuân thủ các quy tắc bảo mật của tiêu chuẩn SOC2 Type II. Nhật ký này phải lưu trữ tối thiểu 90 ngày, được mã hóa dữ liệu tại chỗ (encryption at rest) và kiểm soát quyền truy cập chặt chẽ. Hệ thống cũng cần kiểm tra tính trùng lặp (idempotency check) dựa trên Idempotency Key trước khi chạy pipeline để tránh chạy trùng một chu kỳ chi phí.
-
-- **Decision**: 
-  Sử dụng cơ sở dữ liệu **Amazon DynamoDB (NoSQL)** kết hợp với mã hóa bằng khóa KMS do khách hàng quản lý (Customer Managed Key - CMK) làm kho lưu trữ Audit Trail và quản lý trạng thái chạy của hệ thống.
-
-- **Consequence**:
-  - **Ưu điểm:**
-    * DynamoDB là dịch vụ Serverless hoàn toàn, hỗ trợ chế độ On-demand (pay-per-request). Với tần suất ghi nhật ký thấp (chỉ ghi khi phát hiện bất thường và thực hiện ngăn chặn), chi phí vận hành gần như bằng $0.
-    * Tích hợp sâu và mượt mà với AWS KMS để tự động mã hóa dữ liệu tại chỗ, đáp ứng ngay lập tức yêu cầu bảo mật của chuẩn SOC2.
-    * Hỗ trợ tính năng TTL (Time To Live) để tự động xóa các bản ghi cũ hơn 90 ngày mà không cần viết code dọn dẹp hoặc tốn thêm chi phí lưu trữ dư thừa.
-    * Tốc độ đọc ghi cực nhanh với độ trễ dưới 10 mili-giây (single-digit millisecond latency), giúp việc kiểm tra Idempotency Key diễn ra tức thì trước khi chạy pipeline.
-  - **Đánh đổi:**
-    * Cú pháp truy vấn của NoSQL bị giới hạn, không hỗ trợ các lệnh JOIN phức tạp như SQL truyền thống. Tuy nhiên, nhu cầu truy vấn dữ liệu Audit Trail rất đơn giản (chỉ truy vấn theo IdempotencyKey hoặc lọc theo khoảng thời gian timestamp), do đó cấu trúc Key-Value của DynamoDB là quá đủ và tối ưu.
-
-- **Alternatives considered**:
-  - **Option A (Sử dụng Amazon RDS PostgreSQL làm Audit Database):** Bị loại bỏ vì RDS yêu cầu chi phí duy trì database instance liên tục 24/7 (tối thiểu khoảng $15 -> $30/tháng cho cấu hình nhỏ nhất có Multi-AZ để đảm bảo HA). Chi phí này quá đắt đỏ và lãng phí cho một tác vụ ghi nhật ký với tần suất rất thấp.
-  - **Option B (Ghi trực tiếp log ra Amazon S3 dưới dạng các file JSON thô):** Bị loại bỏ vì S3 không hỗ trợ cơ chế truy vấn nhanh và ghi đè an toàn để thực hiện kiểm tra trùng lặp (idempotency checks) với độ trễ thấp, đồng thời việc hiển thị lịch sử audit log lên QuickSight từ các file S3 thô sẽ phức tạp và chậm hơn rất nhiều so với truy vấn DynamoDB.
+- **Context**: Hệ thống cần lưu giữ nhật ký kiểm toán (Audit Trail) tối thiểu 90 ngày phục vụ SOC2, lưu trữ bộ đệm hoàn tác (rollback-cache), và lưu trữ idempotency cache chống trùng lặp. Tần suất ghi dữ liệu rất thấp (chỉ ghi khi phát hiện bất thường chi phí).
+- **Decision**: Sử dụng Amazon DynamoDB ở chế độ On-Demand (Pay-per-request) làm cơ sở dữ liệu duy nhất. Thiết lập mã hóa dữ liệu bằng khóa KMS do khách hàng quản lý và cấu hình tự động dọn dẹp log cũ thông qua tính năng Time To Live (TTL).
+- **Consequence**: Loại bỏ hoàn toàn chi phí duy trì cố định hàng tháng (đạt mức $0 nếu không phát sinh request). Đảm bảo tính bảo mật và tuân thủ SOC2 dễ dàng thông qua tính năng tự động xóa dữ liệu sau 90 ngày.
+- **Alternatives considered**: Sử dụng Amazon RDS PostgreSQL. Bị loại bỏ do phát sinh chi phí duy trì cố định cao (tối thiểu ~15 USD/tháng cho instance cấu hình thấp nhất) và tốn Ops overhead để bảo trì, sao lưu.
 
 ---
 
-### ADR-003 - Chọn Slack ChatOps và Block Kit làm Approval Gate và giao diện tương tác khẩn cấp
+### ADR-003 - Thiết kế giao diện ChatOps phê duyệt can thiệp qua Slack
 
 - **Status**: Accepted
-- **Date**: 2026-06-24
-- **Context**: 
-  Theo quy tắc an toàn (Safe Containment Boundaries), hệ thống FinOps Watch tuyệt đối không được tự động can thiệp vào môi trường Production mà chỉ thực hiện tag cảnh báo hoặc gửi thông báo. Đối với môi trường Sandbox/Dev, các sự cố rõ ràng và có độ tin cậy cao (confidence >= 80%) sẽ được tự động ngăn chặn (Auto-stop), nhưng các sự cố có độ tin cậy thấp (< 80%) hoặc các tài nguyên nhạy cảm vẫn cần có sự phê duyệt của con người trước khi tắt (Approval Gate). Hệ thống cần một giao diện tương tác nhanh, bảo mật và thân thiện với cả kỹ sư lẫn quản lý tài chính để thực hiện phê duyệt khẩn cấp nhằm giảm thiểu tối đa thời gian xử lý sự cố (MTTR).
+- **Context**: CFO yêu cầu kiểm soát chặt chẽ mọi hành động tắt/giảm tài nguyên của hệ thống FinOps để tránh ảnh hưởng đến các hoạt động nghiệp vụ nhạy cảm, đồng thời kỹ sư cần phương thức can thiệp/hoàn tác nhanh chóng mà không cần đăng nhập AWS Console phức tạp.
+- **Decision**: Xây dựng luồng phê duyệt và hoàn tác tích hợp trực tiếp qua Slack (Slack ChatOps). Khi phát hiện bất thường, hệ thống gửi tin nhắn Block Kit lên Slack chứa thông tin chi tiết và 2 nút tương tác: Approve (Phê duyệt can thiệp) và Rollback (Hoàn tác can thiệp). Yêu cầu Slack Signature Verification tại API Gateway để chống giả mạo nút bấm.
+- **Consequence**: Rút ngắn thời gian phản hồi (RTO) từ vài giờ xuống còn dưới 5 phút, cung cấp trải nghiệm thuận tiện và minh bạch cho kỹ sư phát triển và CFO.
+- **Alternatives considered**: Xây dựng Custom Web Portal riêng biệt để kỹ sư đăng nhập phê duyệt. Bị loại bỏ do làm tăng độ phức tạp của dự án, tốn chi phí phát triển và vận hành frontend, quản lý phân quyền người dùng phức tạp.
 
-- **Decision**: 
-  Sử dụng giải pháp **Slack ChatOps kết hợp với Slack Block Kit** làm giao diện tương tác và Approval Gate chính thức:
-  1. Khi phát hiện bất thường cần phê duyệt, Lambda Orchestrator sẽ gửi một tin nhắn được cấu trúc đẹp mắt bằng Slack Block Kit chứa đầy đủ thông tin (Squad, Service, Cost, Resource ID) kèm các nút bấm tương tác trực quan (Approve / Reject / Rollback).
-  2. Sử dụng **AWS Lambda Function URL** (hoặc API Gateway) đóng vai trò là Callback Handler để tiếp nhận và xác thực yêu cầu khi người dùng click vào nút bấm trên Slack, sau đó thực thi hành động tương ứng trên AWS và ghi log lại.
+---
 
-- **Consequence**:
-  - **Ưu điểm:**
-    * Tận dụng kênh giao tiếp Slack sẵn có của doanh nghiệp. Các kỹ sư và quản lý tài chính có thể phê duyệt hoặc rollback ngay lập tức từ điện thoại di động hoặc máy tính mà không cần phải truy cập vào AWS Console hay bất kỳ trang web quản trị nào khác.
-    * Tiết kiệm 100% thời gian thiết kế, lập trình và bảo trì một giao diện Web Frontend riêng biệt (như React/Next.js), giúp nhóm CDO tập trung hoàn thiện hạ tầng cốt lõi trong thời gian 2 tuần ngắn ngủi của Capstone.
-    * Tốc độ phản hồi cực kỳ nhanh, giúp giảm thời gian rò rỉ chi phí (cost leak duration) xuống mức tối thiểu.
-  - **Đánh đổi:**
-    * Phụ thuộc hoàn toàn vào tính sẵn sàng của dịch vụ Slack bên thứ ba. Nếu Slack gặp sự cố sập mạng, quy trình phê duyệt thủ công sẽ bị gián đoạn. Để giảm thiểu rủi ro này, hệ thống sẽ hỗ trợ cơ chế dự phòng: Kỹ sư vẫn có thể đăng nhập vào AWS Console để thực hiện tắt hoặc tag thủ công và hệ thống sẽ tự động đồng bộ trạng thái vào DynamoDB.
-    * Đòi hỏi phải cấu hình bảo mật chặt chẽ để xác thực chữ ký của Slack (Slack Signature Verification) trong Callback Handler nhằm ngăn chặn việc giả mạo yêu cầu phê duyệt từ bên ngoài.
+### ADR-004 - Chuyển sang kiến trúc mạng VPC hoàn toàn riêng tư không có NAT Gateway (Zero-NAT)
 
-- **Alternatives considered**:
-  - **Option A (Xây dựng trang Web Portal quản trị riêng bằng React/Next.js host trên CloudFront/S3):** Bị loại bỏ vì thời gian xây dựng quá lâu, đòi hỏi phải thiết lập thêm cơ chế quản lý danh tính, phân quyền đăng nhập (AuthN/AuthZ như Cognito) rất phức tạp, tốn kém tài nguyên và không khả thi trong phạm vi thời gian của dự án.
-  - **Option B (Gửi email yêu cầu phê duyệt thông qua AWS SES):** Bị loại bỏ vì email có độ trễ lớn, giao diện tương tác kém trực quan hơn rất nhiều so với tin nhắn Slack và các kỹ sư thường không kiểm tra email liên tục bằng các kênh chat công việc, dẫn đến thời gian rò rỉ chi phí (cost leak) kéo dài.
+- **Status**: Accepted
+- **Context**: Doanh nghiệp yêu cầu bảo vệ tuyệt đối dữ liệu tài chính (CUR) và thông tin hạ tầng khỏi internet công cộng. Tuy nhiên, NAT Gateway mặc định của AWS tiêu tốn chi phí cố định tối thiểu $32.85/tháng cho mỗi cổng, gây lãng phí lớn khi hệ thống chạy ở quy mô nhỏ hoặc thử nghiệm Sandbox.
+- **Decision**: Loại bỏ hoàn toàn Internet Gateway, NAT Gateway và Public Subnets khỏi VPC. Đặt toàn bộ các tài nguyên tính toán (ECS Fargate, Lambda Orchestrator) vào mạng riêng tư (Private Subnets). Thiết lập 8 Interface VPC Endpoints và Gateway Endpoints để kết nối an toàn với các dịch vụ AWS. Đưa Lambda Alert Processor và Lambda Delete Resource ra ngoài VPC (Non-VPC) để gọi Slack Webhook trực tiếp qua internet công cộng hoàn toàn miễn phí.
+- **Consequence**: Loại bỏ hoàn toàn chi phí NAT Gateway và giảm thiểu tối đa diện tấn công mạng. Đánh đổi bằng chi phí duy trì cố định cho 8 Interface Endpoints (~$115.20/tháng), tuy nhiên ở quy mô multi-tenant >= 50 tenants, chi phí phân bổ cho mỗi tenant chỉ còn ~$2.30/tháng, tối ưu hơn nhiều so với việc duy trì NAT và phí data transfer qua NAT lớn.
+- **Alternatives considered**: Giữ nguyên mạng Public Subnets và sử dụng NAT Gateway. Bị loại bỏ do chi phí cố định cao và tạo thêm diện tấn công logic trực tiếp lên tài nguyên private.
+
+---
+
+### ADR-005 - Áp dụng cơ chế co giãn theo lịch (Scheduled Auto-Scaling) cho AI Engine trên ECS Fargate
+
+- **Status**: Accepted
+- **Context**: AI Engine chạy trên ECS Fargate cấu hình 1 vCPU và 2 GB RAM tiêu tốn khoảng $35/tháng nếu duy trì hoạt động 24/7. Trong khi đó, hệ thống vận hành theo chu kỳ Batch 24 giờ và chỉ thực sự phân tích dữ liệu một lần duy nhất trong ngày (khoảng 1 giờ chạy thực tế).
+- **Decision**: Cấu hình Application Auto Scaling để điều chỉnh Desired Count của ECS Service `ai-engine` theo lịch trình định sẵn: nâng từ 0 task lên 1 task vào lúc 01:55 UTC (5 phút trước giờ chạy batch) để chuẩn bị tài nguyên, và hạ số lượng task về 0 vào lúc 03:20 UTC sau khi batch hoàn tất chạy truy vấn Athena và Bedrock.
+- **Consequence**: Cắt giảm chi phí Fargate Compute rỗng hàng tháng xuống 92.5%, chỉ còn phát sinh ~$2.77/tháng cho toàn bộ hệ thống. Đánh đổi bằng việc AI Engine sẽ ở trạng thái offline ngoài khung giờ chạy batch, do đó các yêu cầu phân tích ad-hoc ngoài khung giờ này sẽ không được đáp ứng tức thời. Hạn chế này được chấp nhận do tính chất batch 24h của hệ thống FinOps.
+- **Alternatives considered**: Duy trì ECS Fargate chạy 24/7 với 1 replica. Bị loại bỏ do gây lãng phí chi phí chạy rỗng lớn, vi phạm yêu cầu phi chức năng chi phí < $5.00/tenant/tháng của CFO.

@@ -1,4 +1,4 @@
-# Configuration for Terraform Providers and AWS Client Settings
+# Cấu hình cho các Nhà cung cấp dịch vụ (Providers) và Cài đặt Client AWS
 
 terraform {
   required_version = ">= 1.5.0"
@@ -14,7 +14,7 @@ terraform {
 provider "aws" {
   region = var.aws_region
 
-  # Default tags applied to all resources to enforce FinOps best practices
+  # Các tag mặc định gán cho mọi tài nguyên được khởi tạo nhằm tuân thủ FinOps
   default_tags {
     tags = {
       Project     = "FinOps-Watch"

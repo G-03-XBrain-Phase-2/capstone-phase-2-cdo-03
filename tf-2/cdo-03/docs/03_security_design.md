@@ -1,6 +1,6 @@
-# Security Design - Task Force 2 · CDO cdo-03
+# Security Design - Task Force 2 - CDO cdo-03
 
-Tài liệu này trình bày chi tiết thiết kế bảo mật hạ tầng (Security Architecture Design) cho hệ thống FinOps Watch do nhóm CDO cdo-03 triển khai. Thiết kế này tập trung vào việc bảo vệ mạng, kiểm soát truy cập (IAM), quản lý bí mật (Secrets), mã hóa dữ liệu, nhật ký kiểm toán (Audit Trail) và các điểm đối soát tuân thủ chuẩn SOC2 Type II và GDPR.
+Tài liệu này trình bày chi tiết thiết kế bảo mật hạ tầng (Security Architecture Design) cho hệ thống FinOps Watch do nhóm CDO cdo-03 triển khai. Thiết kế này tập trung vào việc bảo vệ mạng, kiểm soát truy cập (IAM), quản lý bí mật (Secrets), mã hóa dữ liệu, nhật ký kiểm toán (Audit Trail) và các điểm đối soát tuân thủ chuẩn SOC2 Type II và GDPR. Toàn bộ thiết kế tuân thủ nguyên tắc không sử dụng máy chủ công khai và cô lập hoàn toàn môi trường tính toán nhạy cảm.
 
 ---
 
@@ -19,17 +19,15 @@ graph TD
             subgraph "Private Subnets (10.0.10.0/24, 10.0.11.0/24)"
                 Orchestrator[Lambda Orchestrator]
                 AIEngine[ECS Fargate Tasks]
-                ALB[Internal ALB]
             end
 
             VPCE[VPC Endpoints Interface/Gateway]
         end
 
         Lambda_Alert[Lambda Alert Processor - Non-VPC]
-        Lambda_Delete[Lambda Delete Resource - Non-VPC]
-        APIGW[Private API Gateway]
+        APIGW_Public[Public API Gateway]
         SQS[SQS Queue]
-        DynamoDB[(DynamoDB Audit Trail)]
+        DynamoDB[(DynamoDB Audit Trail & Platform Cache)]
         Athena[Amazon Athena]
         S3_CUR[(S3 CUR Bucket)]
         ECR[Amazon ECR]
@@ -38,15 +36,15 @@ graph TD
     Slack[Slack Workspace]
 
     Orchestrator -->|1. Query CUR| VPCE --> Athena & S3_CUR
-    Orchestrator -->|2. POST Cost| ALB --> AIEngine
-    AIEngine -->|3. Send results| VPCE --> APIGW --> SQS
-    SQS -->|4. Trigger| Lambda_Alert
-    Lambda_Alert -->|5. Log Audit| VPCE --> DynamoDB
-    Lambda_Alert -->|6. Post Alert| Slack
+    Orchestrator -->|2. HTTP POST (Port 8080)| AIEngine
+    AIEngine -->|3. HTTP Response| Orchestrator
+    Orchestrator -->|4. Log Audit & Cache| VPCE --> DynamoDB
+    Orchestrator -->|5. Send Alert Msg| VPCE --> SQS
+    SQS -->|6. Trigger| Lambda_Alert
+    Lambda_Alert -->|7. Post Alert| Slack
 
-    Slack -->|7. Callback Click| Lambda_Delete
-    Lambda_Delete -->|8. Run boto3| Dev_Account[("Dev Account Resources")]
-    Lambda_Delete -->|9. Update Log| VPCE --> DynamoDB
+    Slack -->|8. Callback Click| APIGW_Public -->|9. Forward Callback| Orchestrator
+    Orchestrator -->|10. Assume Role & Stop/Tag| Dev_Account[("Dev Account Resources")]
 ```
 
 ### 1.2 Security Groups
@@ -55,18 +53,18 @@ Chúng tôi áp dụng quy tắc chặn hoàn toàn mặc định (Default Deny 
 
 | SG Name | Inbound (Chiều vào) | Outbound (Chiều ra) | Attached To (Gắn vào) | Justification (Lý do cấu hình) |
 |---|---|---|---|---|
-| `tf-2-cdo-03-orchestrator-sg` | Không nhận kết nối trực tiếp (Lambda được kích hoạt bởi EventBridge) | * Port 443 to `alb-sg`<br>* Port 443 to `vpc-endpoints-sg` | AWS Lambda Orchestrator | Chỉ cho phép Lambda gọi API của AI Engine qua Internal ALB và truy cập dịch vụ AWS qua VPC Endpoints. |
-| `tf-2-cdo-03-alb-sg` | Port 443 từ `orchestrator-sg` | Port 8080 to `ai-engine-sg` | Internal ALB | Nhận traffic từ Lambda Orchestrator và điều phối đến các ECS Task trong Private Subnet. |
-| `tf-2-cdo-03-ai-engine-sg` | Port 8080 từ `alb-sg` | Port 443 to `vpc-endpoints-sg` | ECS Fargate Tasks (AI Engine) | Chỉ tiếp nhận yêu cầu phân tích từ Internal ALB. Mọi chiều đi ra ngoài đều phải qua VPC Endpoints. |
-| `tf-2-cdo-03-vpc-endpoints-sg` | Port 443 từ `orchestrator-sg` và `ai-engine-sg` | Không có (None) | VPC Interface Endpoints (execute-api, Secrets Manager, ECR, DynamoDB) | Cho phép các tài nguyên trong Private Subnet kết nối an toàn tới các dịch vụ AWS thông qua Private IP nội bộ. |
+| `tf-2-cdo-03-orchestrator-sg` | Không nhận kết nối trực tiếp (Lambda được kích hoạt bởi EventBridge) | *Port 8080 to `tf-2-ai-engine-sg`<br>* Port 443 to `vpc-endpoints-sg` | AWS Lambda Orchestrator | Chỉ cho phép Lambda gọi API của AI Engine trực tiếp trên cổng 8080 và truy cập dịch vụ AWS qua VPC Endpoints. |
+| `tf-2-ai-engine-sg` | Port 8080 từ `orchestrator-sg` | Port 443 to `vpc-endpoints-sg` | ECS Fargate Tasks (AI Engine) | Chỉ tiếp nhận yêu cầu phân tích trực tiếp từ Lambda Orchestrator. Mọi chiều đi ra ngoài đều phải qua VPC Endpoints. |
+| `tf-2-cdo-03-vpc-endpoints-sg` | Port 443 từ `orchestrator-sg` và `tf-2-ai-engine-sg` | Không có (None) | VPC Interface Endpoints (ECR, SQS, CloudWatch logs, Athena, STS, Bedrock Runtime) | Cho phép các tài nguyên trong Private Subnet kết nối an toàn tới các dịch vụ AWS thông qua Private IP nội bộ. |
 
 ### 1.3 VPC Endpoints & Zero-NAT Routing
 
 Để loại bỏ hoàn toàn NAT Gateway và bảo vệ luồng dữ liệu nhạy cảm, hệ thống triển khai các VPC Endpoints đặc thù:
 
-1.  **VPC Gateway Endpoint cho Amazon S3:** Định tuyến toàn bộ lưu lượng truy cập từ Lambda/Athena tới S3 CUR Bucket hoàn toàn qua mạng nội bộ của AWS, không đi qua NAT Gateway.
-2.  **VPC Interface Endpoint cho Amazon API Gateway (execute-api):** Đảm bảo ECS Fargate kết nối và gửi kết quả phân tích sang API Gateway Private hoàn toàn nội bộ.
-3.  **VPC Interface Endpoint cho AWS Secrets Manager & ECR:** Cho phép ECS Fargate lấy các thông tin cấu hình nhạy cảm và pull Docker image mà không cần đi qua Internet.
+1. **VPC Gateway Endpoint cho Amazon S3 & DynamoDB:** Định tuyến toàn bộ lưu lượng truy cập từ Lambda/Athena tới S3 CUR Bucket và DynamoDB hoàn toàn qua mạng nội bộ của AWS, không đi qua NAT Gateway và không phát sinh chi phí.
+2. **Loại bỏ execute-api VPC Endpoint:** ECS Fargate AI Engine không gọi API Gateway ở runtime mà trả kết quả phân tích trực tiếp qua HTTP response đồng bộ cho Lambda Orchestrator, do đó loại bỏ hoàn toàn execute-api endpoint để tiết kiệm chi phí.
+3. **VPC Interface Endpoint cho ECR, Athena, STS, Bedrock Runtime, CloudWatch logs, SQS:** Cho phép các tài nguyên private thực hiện pull image, truy vấn Athena, Assume Role chéo tài khoản, gọi Bedrock LLM và ghi logs hoàn toàn nội bộ trong AWS backbone network.
+4. **Tối ưu hóa Secrets Manager Endpoint:** Secrets Manager VPC Endpoint bị loại bỏ để tiết kiệm chi phí cố định. Các tài nguyên trong VPC (như Fargate AI Engine) không cần gọi Secrets Manager do sử dụng cơ chế IAM Roles để phân quyền trực tiếp lên S3/DynamoDB, loại bỏ hoàn toàn việc sử dụng mật khẩu tĩnh. Chỉ có các Lambda Non-VPC (alert-processor, delete-resource) chạy ngoài VPC mới truy cập Secrets Manager qua internet công cộng (miễn phí, không tốn endpoint).
 
 ---
 
@@ -77,7 +75,8 @@ Nguyên tắc đặc quyền tối thiểu (Least Privilege Access) được áp
 ### 2.1 Service Roles và IAM Policies Detail
 
 #### A. Role: `tf-2-cdo-03-orchestrator-role` (Lambda Orchestrator Service Role)
-Role này chỉ được cấp các quyền đọc dữ liệu chi phí từ Athena/S3, gọi ECS Fargate thông qua Internal ALB, và ghi log vào DynamoDB.
+
+Role này chỉ được cấp các quyền đọc dữ liệu chi phí từ Athena/S3, gọi trực tiếp ECS Fargate thông qua tên miền AWS Cloud Map, và ghi log vào DynamoDB.
 
 Dưới đây là IAM Policy chi tiết gắn kèm với Role này:
 
@@ -120,8 +119,8 @@ Dưới đây là IAM Policy chi tiết gắn kèm với Role này:
                 "s3:PutObject"
             ],
             "Resource": [
-                "arn:aws:s3:::company-cdo-200000000012-telemetry",
-                "arn:aws:s3:::company-cdo-200000000012-telemetry/*"
+                "arn:aws:s3:::company-cdo-*-telemetry",
+                "arn:aws:s3:::company-cdo-*-telemetry/*"
             ]
         },
         {
@@ -172,7 +171,8 @@ Dưới đây là IAM Policy chi tiết gắn kèm với Role này:
 ```
 
 #### B. Role: `tf-2-cdo-03-delete-resource-role` (Lambda Delete Resource Service Role)
-Role này được gán cho Lambda xử lý hành động ngăn chặn (Approve/Rollback) kích hoạt từ Slack. Nó cần quyền Assume Role sang tài khoản Dev (`Dev Account`) để thực hiện dừng tài nguyên lãng phí.
+
+Role này được gán cho Lambda xử lý hành động ngăn chặn (Approve/Rollback) kích hoạt từ Slack. Nó cần quyền Assume Role sang tài khoản Spoke để thực hiện dừng tài nguyên lãng phí.
 
 IAM Policy chi tiết gắn kèm với Role này:
 
@@ -184,7 +184,7 @@ IAM Policy chi tiết gắn kèm với Role này:
             "Sid": "AssumeDevAccountRole",
             "Effect": "Allow",
             "Action": "sts:AssumeRole",
-            "Resource": "arn:aws:iam::200000000012:role/FinOpsContainmentRole"
+            "Resource": "arn:aws:iam::*:role/containment-executor-role"
         },
         {
             "Sid": "DynamoDBAuditTrailUpdate",
@@ -216,7 +216,8 @@ IAM Policy chi tiết gắn kèm với Role này:
 ```
 
 #### C. Role: `tf-2-cdo-03-ai-engine-role` (ECS Fargate AI Engine Service Role)
-Role này được gán cho các ECS Task chạy AI Engine trong Private Subnet của VPC. Nó cho phép AI Engine tải các mô hình cấu hình, ghi nhận kết quả phân tích đến API Gateway Private và gọi dịch vụ Amazon Bedrock để suy diễn AI.
+
+Role này được gán cho các ECS Task chạy AI Engine trong Private Subnet của VPC. Nó cho phép AI Engine tải các mô hình cấu hình và gọi dịch vụ Amazon Bedrock để suy diễn AI.
 
 IAM Policy chi tiết gắn kèm với Role này:
 
@@ -232,14 +233,21 @@ IAM Policy chi tiết gắn kèm với Role này:
                 "bedrock:InvokeModelWithResponseStream"
             ],
             "Resource": [
-                "arn:aws:bedrock:ap-southeast-1::foundation-model/anthropic.claude-3-5-sonnet-*"
+                "arn:aws:bedrock:ap-southeast-1::foundation-model/amazon.nova-pro-*"
             ]
         },
         {
-            "Sid": "APIGatewayExecuteAccess",
+            "Sid": "DynamoDBAccess",
             "Effect": "Allow",
-            "Action": "execute-api:Invoke",
-            "Resource": "arn:aws:execute-api:ap-southeast-1:*:*/*/POST/anomalies"
+            "Action": [
+                "dynamodb:GetItem",
+                "dynamodb:PutItem",
+                "dynamodb:UpdateItem"
+            ],
+            "Resource": [
+                "arn:aws:dynamodb:ap-southeast-1:*:table/finops-cdo-platform",
+                "arn:aws:dynamodb:ap-southeast-1:*:table/finops-idempotency"
+            ]
         },
         {
             "Sid": "S3TelemetryBucketAccess",
@@ -250,8 +258,8 @@ IAM Policy chi tiết gắn kèm với Role này:
                 "s3:PutObject"
             ],
             "Resource": [
-                "arn:aws:s3:::company-cdo-200000000012-telemetry",
-                "arn:aws:s3:::company-cdo-200000000012-telemetry/*"
+                "arn:aws:s3:::company-cdo-*-telemetry",
+                "arn:aws:s3:::company-cdo-*-telemetry/*"
             ]
         },
         {
@@ -267,14 +275,17 @@ IAM Policy chi tiết gắn kèm với Role này:
 }
 ```
 
-#### D. Ràng buộc an toàn cốt lõi (Boundary Enforcement Policy tại Dev Account)
-Để bảo vệ an toàn và ngăn chặn các hành động phá hoại, IAM Role `FinOpsContainmentRole` tại tài khoản Dev cấu hình giới hạn cứng:
-1.  **Cấm tuyệt đối hành động Terminate/Delete tài nguyên:** Chỉ cho phép các hành động `StopInstances`, `StopDBInstance`, `StopNotebookInstance`. Không gán các quyền `TerminateInstances` hoặc `DeleteDBInstance`.
-2.  **Chỉ can thiệp trên môi trường Sandbox/Dev:** Thao tác stop bắt buộc đi kèm điều kiện kiểm tra Tag:
+#### D. Ràng buộc an toàn cốt lõi (Boundary Enforcement Policy tại Spoke Account)
+
+Để bảo vệ an toàn và ngăn chặn các hành động phá hoại, IAM Role `containment-executor-role` tại tài khoản Spoke cấu hình giới hạn cứng:
+
+1. **Cấm tuyệt đối hành động Terminate/Delete tài nguyên:** Chỉ cho phép các hành động `StopInstances`, `StopDBInstance`, `StopNotebookInstance`. Không gán các quyền `TerminateInstances` hoặc `DeleteDBInstance`.
+2. **Chỉ can thiệp trên môi trường Sandbox/Dev:** Thao tác stop bắt buộc đi kèm điều kiện kiểm tra Tag:
+
     ```json
     "Condition": {
         "StringEquals": {
-            "ec2:ResourceTag/Environment": "sandbox"
+            "aws:ResourceTag/environment": ["sandbox", "dev"]
         }
     }
     ```
@@ -290,20 +301,13 @@ IAM Policy chi tiết gắn kèm với Role này:
 | Secret Name | Storage Service | Rotation Cadence | Accessed By | Justification |
 |---|---|---|---|---|
 | `/tf-2/cdo-03/slack/webhook` | AWS Systems Manager (SSM) Parameter Store (SecureString) | Thay đổi thủ công khi cần | Lambda Alert Processor | Webhook URL dùng để gửi cảnh báo Block Kit đến kênh Slack của đội Tài chính/Kỹ thuật. |
-| `tf-2-cdo-03-db-credentials` | AWS Secrets Manager | 30 ngày tự động | ECS Fargate AI Engine | Thông tin tài khoản admin để AI Engine kết nối cơ sở dữ liệu lưu baseline cấu hình chi phí. |
 | `slack-signature-signing-secret` | AWS Secrets Manager | Thay đổi thủ công khi cần | Lambda Delete Resource | Dùng để xác thực yêu cầu gửi từ Slack (Slack Signature Verification) nhằm chống giả mạo nút Approve/Reject. |
 
 ### 3.2 Secrets Rotation and Retrieval Mechanism (Cơ chế xoay vòng và truy xuất thông tin mật)
 
-Để đảm bảo các thông tin mật không bị lộ lọt và tuân thủ chuẩn SOC2:
-*   **Truy xuất Runtime (Runtime Retrieval):** Các container chạy trên ECS Fargate và các hàm Lambda không được lưu trữ cứng thông tin bí mật trong biến môi trường hoặc mã nguồn. Thay vào đó, chúng gọi trực tiếp đến AWS Secrets Manager hoặc Systems Manager Parameter Store tại thời điểm khởi chạy hoặc thực thi (Runtime).
-*   **Cơ chế lưu tạm (Caching):** Để giảm thiểu số lượng cuộc gọi API (giảm chi phí và tránh bị rate limit từ AWS API), các ứng dụng triển khai cơ chế Caching cục bộ cho các token bí mật với thời gian sống (TTL) là 5 phút. Sau 5 phút, ứng dụng sẽ thực hiện gọi lại Secrets Manager để lấy giá trị mới nhất.
-*   **Tự động xoay vòng (Automated Rotation):** Khóa kết nối cơ sở dữ liệu `tf-2-cdo-03-db-credentials` trong Secrets Manager được cấu hình tự động xoay vòng mỗi 30 ngày thông qua một AWS Lambda Rotation Function. Hàm này thực hiện:
-    1. Tạo một mật khẩu mới cho database user.
-    2. Cập nhật mật khẩu mới vào Amazon RDS (hoặc DynamoDB nếu cần).
-    3. Thử nghiệm kết nối với mật khẩu mới.
-    4. Chuyển đổi trạng thái mật khẩu mới thành Active trong Secrets Manager.
-    5. Hủy kích hoạt mật khẩu cũ.
+* **Truy xuất Runtime (Runtime Retrieval):** Các container chạy trên ECS Fargate và các hàm Lambda không được lưu trữ cứng thông tin bí mật trong biến môi trường hoặc mã nguồn. Thay vào đó, chúng gọi trực tiếp đến AWS Secrets Manager hoặc Systems Manager Parameter Store tại thời điểm khởi chạy hoặc thực thi (Runtime).
+* **Cơ chế lưu tạm (Caching):** Để giảm thiểu số lượng cuộc gọi API (giảm chi phí và tránh bị rate limit từ AWS API), các ứng dụng triển khai cơ chế Caching cục bộ cho các token bí mật với thời gian sống (TTL) là 5 phút. Sau 5 phút, ứng dụng sẽ thực hiện gọi lại Secrets Manager để lấy giá trị mới nhất.
+* **Loại bỏ thông tin kết nối DB:** Do sử dụng DynamoDB (serverless) làm database duy nhất cho audit và cache, hệ thống loại bỏ hoàn toàn nhu cầu quản lý database credentials tĩnh, giảm thiểu rủi ro bảo mật rò rỉ thông tin đăng nhập.
 
 ---
 
@@ -324,8 +328,8 @@ Chúng tôi triển khai mã hóa toàn diện dữ liệu cả khi lưu trữ (
 
 ### 4.2 Encryption in Transit (Mã hóa dữ liệu truyền tải)
 
-*   **HTTPS/TLS 1.2+ Only:** Toàn bộ các cuộc gọi API giữa các thành phần bắt buộc phải sử dụng giao thức HTTPS với phiên bản TLS tối thiểu là 1.2.
-*   **VPC Endpoint Private Path:** Dữ liệu CUR từ S3 truyền qua Athena và Lambda hoàn toàn đi qua đường truyền nội bộ riêng tư của AWS thông qua Gateway Endpoint, loại bỏ hoàn toàn việc truyền gói tin qua Internet công cộng.
+* **HTTPS/TLS 1.2+ Only:** Toàn bộ các cuộc gọi API giữa các thành phần bắt buộc phải sử dụng giao thức HTTPS với phiên bản TLS tối thiểu là 1.2.
+* **VPC Endpoint Private Path:** Dữ liệu CUR từ S3 truyền qua Athena và Lambda hoàn toàn đi qua đường truyền nội bộ riêng tư của AWS thông qua Gateway Endpoint, loại bỏ hoàn toàn việc truyền gói tin qua Internet công cộng.
 
 ---
 
@@ -334,6 +338,7 @@ Chúng tôi triển khai mã hóa toàn diện dữ liệu cả khi lưu trữ (
 Nhật ký kiểm toán chi tiết giúp doanh nghiệp có khả năng truy vết nguồn gốc (non-repudiation) cho bất kỳ hành động can thiệp hạ tầng nào.
 
 ### 5.1 Cấu trúc bản ghi nhật ký kiểm toán (DynamoDB Schema)
+
 Mỗi khi Lambda thực hiện hành động ngăn chặn (hoặc mô phỏng ở chế độ Dry-Run), một bản ghi chi tiết dạng JSON sẽ được đẩy vào bảng DynamoDB `finops-audit-trail`. Bản ghi này lưu vết chi tiết bao gồm thông tin về tác nhân (actor), trạng thái trước/sau của tài nguyên (before/after state) và payload rollback phục vụ hoàn tác:
 
 ```json
@@ -381,9 +386,10 @@ Mỗi khi Lambda thực hiện hành động ngăn chặn (hoặc mô phỏng �
 ### 5.2 Idempotency Check and Deduplication Flow (Cơ chế kiểm tra trùng lặp và đối soát)
 
 Do hệ thống chạy batch định kỳ được kích hoạt bởi EventBridge, có rủi ro là một chu kỳ quét có thể bị kích hoạt trùng lặp do cơ chế retry hoặc lỗi từ hạ tầng AWS (At-least-once delivery). Để chống trùng lặp dữ liệu:
-*   **Tạo IdempotencyKey:** Lambda Orchestrator tạo ra một `IdempotencyKey` duy nhất cho mỗi lượt quét dựa trên định dạng: `{tenant_id}:{billing_period_date}:{step}` (ví dụ: `squad-data-science:202606:detect`), bắt buộc sử dụng các hậu tố đại diện tương ứng cho từng bước của pipeline (`:detect`, `:decide`, `:verify`) để tránh trùng lặp và xung đột cache.
-*   **Kiểm tra trùng lặp trên DynamoDB:** Trước khi bắt đầu thực hiện truy vấn Athena và gửi dữ liệu cho AI Engine, Orchestrator sẽ thử thực hiện ghi một bản ghi ghi nhận trạng thái khởi chạy (`STATUS=INITIALIZED`) vào bảng DynamoDB `finops-audit-trail`.
-*   **Sử dụng Conditional Write:** Lệnh ghi sử dụng điều kiện `attribute_not_exists(IdempotencyKey)`. Nếu bản ghi đã tồn tại (tức lượt quét cho chu kỳ này đã hoặc đang được xử lý), DynamoDB sẽ trả về lỗi `ConditionalCheckFailedException`. Orchestrator sẽ phát hiện lỗi này, ghi log cảnh báo trùng lặp và dừng thực thi một cách an toàn mà không phát sinh thêm chi phí phân tích AI hay gửi cảnh báo Slack thừa.
+
+* **Tạo IdempotencyKey:** Lambda Orchestrator tạo ra một `IdempotencyKey` duy nhất cho mỗi lượt quét dựa trên định dạng: `{tenant_id}:{billing_period_date}:{step}` (ví dụ: `squad-data-science:202606:detect`), bắt buộc sử dụng các hậu tố đại diện tương ứng cho từng bước của pipeline (`:detect`, `:decide`, `:verify`) để tránh trùng lặp và xung đột cache.
+* **Kiểm tra trùng lặp trên DynamoDB:** Trước khi bắt đầu thực hiện truy vấn Athena và gửi dữ liệu cho AI Engine, Orchestrator sẽ thử thực hiện ghi một bản ghi ghi nhận trạng thái khởi chạy (`STATUS=INITIALIZED`) vào bảng DynamoDB `finops-audit-trail`.
+* **Sử dụng Conditional Write:** Lệnh ghi sử dụng điều kiện `attribute_not_exists(IdempotencyKey)`. Nếu bản ghi đã tồn tại (tức lượt quét cho chu kỳ này đã hoặc đang được xử lý), DynamoDB sẽ trả về lỗi `ConditionalCheckFailedException`. Orchestrator sẽ phát hiện lỗi này, ghi log cảnh báo trùng lặp và dừng thực thi một cách an toàn mà không phát sinh thêm chi phí phân tích AI hay gửi cảnh báo Slack thừa.
 
 ---
 
@@ -391,12 +397,14 @@ Do hệ thống chạy batch định kỳ được kích hoạt bởi EventBridg
 
 Chúng tôi bảo đảm tính an toàn cho môi trường container chạy AI Engine trên ECS Fargate:
 
-1.  **Image Vulnerability Scanning (Quét lỗ hổng Image):** Tích hợp công cụ quét image tự động của AWS ECR (quét khi push image). Toàn bộ các lỗ hổng mức độ **CRITICAL** bắt buộc phải bằng 0 và lỗ hổng mức độ **HIGH** phải nhỏ hơn hoặc bằng 3 kèm tài liệu giải trình giảm thiểu rủi ro thì mới được phép deploy lên Fargate.
-2.  **Read-Only Root Filesystem (Hệ thống tệp chỉ đọc):** Cấu hình tác vụ Fargate chạy với phân vùng root ở chế độ chỉ đọc nhằm ngăn chặn mã độc ghi đè file hệ thống:
+1. **Image Vulnerability Scanning (Quét lỗ hổng Image):** Tích hợp công cụ quét image tự động của AWS ECR (quét khi push image). Toàn bộ các lỗ hổng mức độ **CRITICAL** bắt buộc phải bằng 0 và lỗ hổng mức độ **HIGH** phải nhỏ hơn hoặc bằng 3 kèm tài liệu giải trình giảm thiểu rủi ro thì mới được phép deploy lên Fargate.
+2. **Read-Only Root Filesystem (Hệ thống tệp chỉ đọc):** Cấu hình tác vụ Fargate chạy với phân vùng root ở chế độ chỉ đọc nhằm ngăn chặn mã độc ghi đè file hệ thống:
+
     ```json
     "readonlyRootFilesystem": true
     ```
-3.  **Chặn đặc quyền tối cao (Run As Non-Root):** Cấu hình Dockerfile của AI Engine chạy dưới quyền user không phải root (ví dụ: gán `USER appuser` trong Dockerfile) và tắt quyền hạn leo thang trong task definition.
+
+3. **Chặn đặc quyền tối cao (Run As Non-Root):** Cấu hình Dockerfile của AI Engine chạy dưới quyền user không phải root (ví dụ: gán `USER appuser` trong Dockerfile) và tắt quyền hạn leo thang trong task definition.
 
 ---
 
@@ -406,10 +414,10 @@ Chúng tôi bảo đảm tính an toàn cho môi trường container chạy AI E
 
 | Kiểm soát SOC2 | Yêu cầu kiểm soát | Giải pháp đáp ứng của FinOps Watch |
 |---|---|---|
-| **CC6.1 (Logical Access)** | Hạn chế quyền truy cập logic vào hệ thống, dữ liệu chỉ gán cho người có thẩm quyền. | * Áp dụng IAM Least Privilege cho Lambda.<br>* Bắt buộc xác thực chữ ký (Slack Signature Verification) trước khi thực hiện Approve hành động ngăn chặn qua Slack. |
-| **CC6.3 (Data Transmission)** | Bảo vệ dữ liệu truyền tải chống nghe lén và sửa đổi. | * 100% dữ liệu truyền qua HTTPS/TLS 1.2+.<br>* Sử dụng VPC Gateway Endpoint để truyền file CUR nội bộ, không qua Internet. |
-| **CC7.2 (System Monitoring)** | Giám sát hạ tầng để phát hiện các hành vi bất thường hoặc lỗ hổng. | * Tích hợp AI Engine phân tích dữ liệu CUR liên tục.<br>* Cấu hình CloudWatch Alarm giám sát lỗi của Lambda Orchestrator. |
-| **CC8.1 (Change Management)** | Quản lý thay đổi hạ tầng có phê duyệt và kiểm tra vết. | * Toàn bộ hạ tầng VPC, Lambda, DynamoDB được định nghĩa 100% bằng Terraform (IaC).<br>* Mọi thay đổi phải đi qua Pull Request trên GitHub, chạy CI tự động và lưu lịch sử Git. |
+| **CC6.1 (Logical Access)** | Hạn chế quyền truy cập logic vào hệ thống, dữ liệu chỉ gán cho người có thẩm quyền. | *Áp dụng IAM Least Privilege cho Lambda.<br>* Bắt buộc xác thực chữ ký (Slack Signature Verification) trước khi thực hiện Approve hành động ngăn chặn qua Slack. |
+| **CC6.3 (Data Transmission)** | Bảo vệ dữ liệu truyền tải chống nghe lén và sửa đổi. | *100% dữ liệu truyền qua HTTPS/TLS 1.2+.<br>* Sử dụng VPC Gateway Endpoint để truyền file CUR nội bộ, không qua Internet. |
+| **CC7.2 (System Monitoring)** | Giám sát hạ tầng để phát hiện các hành vi bất thường hoặc lỗ hổng. | *Tích hợp AI Engine phân tích dữ liệu CUR liên tục.<br>* Cấu hình CloudWatch Alarm giám sát lỗi của Lambda Orchestrator. |
+| **CC8.1 (Change Management)** | Quản lý thay đổi hạ tầng có phê duyệt và kiểm tra vết. | *Toàn bộ hạ tầng VPC, Lambda, DynamoDB được định nghĩa 100% bằng Terraform (IaC).<br>* Mọi thay đổi phải đi qua Pull Request trên GitHub, chạy CI tự động và lưu lịch sử Git. |
 
 ---
 
@@ -420,14 +428,14 @@ Chúng tôi bảo đảm tính an toàn cho môi trường container chạy AI E
 | Loại mối đe dọa (STRIDE) | Mô tả chi tiết mối đe dọa | Tác động đến hệ thống | Biện pháp giảm thiểu kiến trúc (Mitigation) |
 |---|---|---|---|
 | **Spoofing (Giả mạo)** | Kẻ tấn công giả mạo Slack Server gửi callback HTTP POST giả đến Delete Resource Lambda URL nhằm tắt các tài nguyên quan trọng trên AWS. | Ngừng hoạt động các tài nguyên sản xuất (mặc dù có chốt chặn môi trường), gây gián đoạn dịch vụ nghiêm trọng. | Thực hiện **Slack Signature Verification** bắt buộc bằng cách băm SHA256 payload với Slack Signing Secret lấy từ Secrets Manager. Mọi request không khớp chữ ký đều bị từ chối với mã lỗi 401. |
-| **Tampering (Sửa đổi dữ liệu)** | Kẻ tấn công sửa đổi kết quả phân tích bất thường trên đường truyền từ ECS Fargate đến API Gateway hoặc thay đổi log hóa đơn CUR trên S3. | Làm sai lệch báo cáo tài chính của CFO, bỏ lọt các sự cố rò rỉ chi phí lớn hoặc kích hoạt ngăn chặn sai. | * Mã hóa TLS 1.2+ toàn bộ luồng truyền dữ liệu.<br>* Sử dụng VPC Gateway Endpoint để cô lập hoàn toàn traffic S3.<br>* Bật **S3 Object Lock** ở chế độ Compliance trong 90 ngày để chống sửa đổi/xóa tệp tin CUR thô. |
+| **Tampering (Sửa đổi dữ liệu)** | Kẻ tấn công sửa đổi kết quả phân tích bất thường trên đường truyền từ ECS Fargate đến API Gateway hoặc thay đổi log hóa đơn CUR trên S3. | Làm sai lệch báo cáo tài chính của CFO, bỏ lọt các sự cố rò rỉ chi phí lớn hoặc kích hoạt ngăn chặn sai. | *Mã hóa TLS 1.2+ toàn bộ luồng truyền dữ liệu.<br>* Sử dụng VPC Gateway Endpoint để cô lập hoàn toàn traffic S3.<br>* Bật **S3 Object Lock** ở chế độ Compliance trong 90 ngày để chống sửa đổi/xóa tệp tin CUR thô. |
 | **Repudiation (Chối bỏ)** | Một kỹ sư thực hiện hành động ngăn chặn hoặc hoàn tác tài nguyên qua Slack nhưng chối bỏ trách nhiệm, hệ thống không lưu vết người thực thi. | Khó khăn khi kiểm toán bảo mật SOC2, không xác định được trách nhiệm khi có sự cố hạ tầng xảy ra. | Hệ thống bắt buộc ghi nhật ký kiểm toán (Audit Trail) vào DynamoDB ghi rõ trường `Actor` (IAM Role/Slack User ID), mã hóa KMS và lưu trữ vĩnh viễn (hoặc TTL 90 ngày) không thể xóa sửa bởi người dùng thông thường. |
-| **Information Disclosure (Lộ thông tin)** | Dữ liệu chi phí nhạy cảm của doanh nghiệp bị rò rỉ ra internet thông qua log CloudWatch hoặc các tệp kết quả Athena lưu trên S3. | Lộ lọt thông tin tài chính mật của doanh nghiệp, vi phạm chính sách bảo mật thông tin nội bộ. | * Mã hóa toàn bộ S3 Bucket và DynamoDB Audit Trail bằng Customer Managed Key (CMK) với chính sách IAM nghiêm ngặt.<br>* Cấu hình S3 Lifecycle Policy tự động dọn dẹp các tệp kết quả Athena tạm thời sau 7 ngày. |
+| **Information Disclosure (Lộ thông tin)** | Dữ liệu chi phí nhạy cảm của doanh nghiệp bị rò rỉ ra internet thông qua log CloudWatch hoặc các tệp kết quả Athena lưu trên S3. | Lộ lọt thông tin tài chính mật của doanh nghiệp, vi phạm chính sách bảo mật thông tin nội bộ. | *Mã hóa toàn bộ S3 Bucket và DynamoDB Audit Trail bằng Customer Managed Key (CMK) với chính sách IAM nghiêm ngặt.<br>* Cấu hình S3 Lifecycle Policy tự động dọn dẹp các tệp kết quả Athena tạm thời sau 7 ngày. |
 | **Elevation of Privilege (Leo thang đặc quyền)** | Kẻ tấn công lợi dụng Lambda Delete Resource để assume role có quyền quản trị cao nhằm tạo mới hoặc xóa tài nguyên ngoài phạm vi FinOps. | Chiếm đoạt tài khoản AWS, tạo tài nguyên đào tiền ảo hoặc xóa toàn bộ database. | Áp dụng chính sách **IAM Permission Boundary** trên IAM Role của Dev Account. Chỉ cho phép các API `Stop` tài nguyên, cấm tuyệt đối các hành vi `Delete` hay `Terminate` và chỉ giới hạn trên các tài nguyên có tag `Environment=sandbox`. |
 
 ---
 
 ## 9. Related documents (Tài liệu liên quan)
 
-*   [02_infra_design.md](file:///Users/enma/Downloads/Coding/Cloud_Engineer/Unitled/capstone-p/capstone/tf-2/cdo-03/docs/02_infra_design.md) - Sơ đồ mạng vật lý và phân bổ tài nguyên.
-*   [08_adrs.md](file:///Users/enma/Downloads/Coding/Cloud_Engineer/Unitled/capstone-p/capstone/tf-2/cdo-03/docs/08_adrs.md) - Các quyết định kiến trúc quan trọng làm cơ sở cho thiết kế bảo mật này (chọn DynamoDB và Slack ChatOps).
+* [02_infra_design.md](02_infra_design.md) - Sơ đồ mạng vật lý và phân bổ tài nguyên.
+* [08_adrs.md](08_adrs.md) - Các quyết định kiến trúc quan trọng làm cơ sở cho thiết kế bảo mật này (chọn DynamoDB và Slack ChatOps).

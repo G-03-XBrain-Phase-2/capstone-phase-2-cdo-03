@@ -1,0 +1,34 @@
+# ==============================================================================
+# TERRAFORM GITIGNORE
+# ==============================================================================
+
+# Local .terraform directory (contains downloaded plugins and modules)
+.terraform/
+
+# Terraform lock file
+.terraform.lock.hcl
+
+# Terraform state files (contains sensitive resource configuration and secrets)
+*.tfstate
+*.tfstate.*
+
+# Crash log files
+crash.log
+crash.*.log
+
+# Terraform variables files (often contains sensitive values/secrets)
+*.tfvars
+*.tfvars.json
+
+# Override files (local overrides)
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# Ignore CLI configuration files
+.terraformrc
+terraform.rc
+
+# Local zip files or generated zip files for deployment
+*.zip
