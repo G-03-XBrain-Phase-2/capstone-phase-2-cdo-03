@@ -6,7 +6,7 @@ Tài liệu này đặc tả chi tiết kiến trúc hạ tầng (Infrastructure
 
 ## 1. Architecture diagram
 
-![So do kien truc FinOps Watch CDO cdo-03](assets/Architect_V2.jpg)
+![So do kien truc FinOps Watch CDO cdo-03](assets/Architect_V3_page-0001.jpg)
 
 *Caption: Sơ đồ kiến trúc hệ thống FinOps Watch CDO cdo-03 được triển khai trên vùng Singapore (ap-southeast-1). Hệ thống được cô lập hoàn toàn trong mạng Private Subnets và giao tiếp với các dịch vụ AWS managed thông qua VPC Endpoints nội bộ, loại bỏ hoàn toàn NAT Gateway để tối ưu hóa chi phí.*
 

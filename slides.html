@@ -1,0 +1,471 @@
+<!doctype html>
+<html lang="vi">
+
+<head>
+    <meta charset="utf-8">
+    <title>FinOps Watch - CDO Platform Presentation</title>
+    <meta name="description" content="FinOps Watch - Continuous Cost Anomaly Detection & Safe Containment Platform">
+    <meta name="author" content="CDO-03 Team">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/reveal.js@4/dist/reveal.css">
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/reveal.js@4/dist/theme/black.css">
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/reveal.js@4/plugin/highlight/monokai.css">
+
+    <!-- Modern Typography -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link
+        href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;600;800&family=Plus+Jakarta+Sans:wght@300;400;500;700&display=swap"
+        rel="stylesheet">
+
+    <style>
+        :root {
+            --r-main-font: 'Plus Jakarta Sans', sans-serif;
+            --r-heading-font: 'Outfit', sans-serif;
+            --r-background-color: #0b0f19;
+            --r-main-color: #f8fafc;
+            --r-heading-color: #f8fafc;
+            --r-link-color: #00d2ff;
+            --r-link-color-hover: #00f5d4;
+            --primary: #00d2ff;
+            --secondary: #00f5d4;
+            --accent: #ff007f;
+            --dark-card: rgba(30, 41, 59, 0.7);
+            --border-glow: rgba(0, 210, 255, 0.3);
+        }
+
+        .reveal {
+            font-family: var(--r-main-font);
+            color: var(--r-main-color);
+            background: #080c14;
+            /* Solid dark background to prevent lag */
+        }
+
+        .reveal h1,
+        .reveal h2,
+        .reveal h3,
+        .reveal h4,
+        .reveal h5,
+        .reveal h6 {
+            font-family: var(--r-heading-font);
+            color: var(--r-heading-color);
+            text-transform: none;
+            font-weight: 800;
+            letter-spacing: -0.02em;
+        }
+
+        .reveal h1 {
+            text-shadow: 0 0 20px rgba(0, 210, 255, 0.4);
+            font-size: 1.8em;
+            line-height: 1.1;
+        }
+
+        .reveal h2 {
+            font-size: 1.15em;
+            margin-bottom: 0.4em;
+            position: relative;
+            display: inline-block;
+        }
+
+        .reveal h2::after {
+            content: '';
+            position: absolute;
+            bottom: -6px;
+            left: 0;
+            width: 40px;
+            height: 3px;
+            background: linear-gradient(90deg, var(--primary), var(--secondary));
+            border-radius: 1.5px;
+        }
+
+        .text-glow {
+            background: linear-gradient(90deg, var(--primary), var(--secondary));
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+        }
+
+        .text-accent {
+            color: var(--accent) !important;
+            text-shadow: 0 0 15px rgba(255, 0, 127, 0.4);
+        }
+
+        .card {
+            background: var(--dark-card);
+            border: 1px solid rgba(255, 255, 255, 0.08);
+            border-radius: 12px;
+            padding: 16px 20px;
+            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.3);
+            backdrop-filter: blur(12px);
+            transition: all 0.3s ease;
+        }
+
+        .card:hover {
+            border-color: var(--primary);
+            box-shadow: 0 10px 40px rgba(0, 210, 255, 0.15);
+            transform: translateY(-5px);
+        }
+
+        .grid-2 {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 20px;
+            align-items: stretch;
+        }
+
+        .grid-3 {
+            display: grid;
+            grid-template-columns: 1fr 1fr 1fr;
+            gap: 15px;
+        }
+
+        .metric-value {
+            font-size: 2.0em;
+            font-weight: 800;
+            font-family: var(--r-heading-font);
+            background: linear-gradient(135deg, var(--primary), var(--secondary));
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            margin: 6px 0;
+            text-shadow: 0 0 10px rgba(0, 210, 255, 0.2);
+        }
+
+        .metric-label {
+            font-size: 0.8em;
+            color: #94a3b8;
+            font-weight: 500;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+        }
+
+        .reveal table {
+            font-size: 0.6em;
+            border-collapse: collapse;
+            width: 100%;
+        }
+
+        .reveal table th {
+            background: rgba(0, 210, 255, 0.1);
+            color: var(--primary);
+            border-bottom: 2px solid var(--primary);
+            padding: 6px 8px;
+            font-weight: 700;
+        }
+
+        .reveal table td {
+            border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+            padding: 6px 8px;
+        }
+
+        .reveal pre {
+            margin: 0 auto;
+            width: 100%;
+            box-shadow: none;
+        }
+
+        .reveal pre code {
+            padding: 8px;
+            border-radius: 8px;
+            max-height: 240px;
+            font-size: 0.85em;
+        }
+
+        .badge {
+            background: rgba(0, 245, 244, 0.1);
+            color: var(--secondary);
+            border: 1px solid var(--secondary);
+            border-radius: 20px;
+            padding: 4px 12px;
+            font-size: 0.6em;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+        }
+
+        .badge-danger {
+            background: rgba(255, 0, 127, 0.1);
+            color: var(--accent);
+            border-color: var(--accent);
+        }
+
+        /* custom visual elements for architecture */
+        .arch-node {
+            background: rgba(30, 41, 59, 0.8);
+            border: 2px solid var(--primary);
+            border-radius: 8px;
+            padding: 10px;
+            text-align: center;
+            font-weight: 700;
+            font-size: 0.7em;
+            box-shadow: 0 0 10px rgba(0, 210, 255, 0.2);
+        }
+
+        .arch-arrow {
+            color: var(--secondary);
+            font-size: 1.2em;
+            text-align: center;
+            font-family: monospace;
+        }
+    </style>
+</head>
+
+<body>
+    <div class="reveal">
+        <div class="slides">
+
+            <!-- Slide 1: Cover -->
+            <section>
+                <div style="margin-top: 50px;">
+                    <span class="badge" style="font-size: 0.6em; padding: 4px 12px;">Task Force 2 - CDO Platform</span>
+                    <h1 style="margin-top: 20px;"><span class="text-glow">FinOps Watch</span></h1>
+                    <h3 style="font-size: 0.9em; color: #94a3b8; font-weight: 400; margin-top: 10px;">
+                        Nền tảng Giám sát Chi phí Đa Thuê An toàn & Tối ưu trên AWS
+                    </h3>
+                    <div style="margin-top: 40px; font-size: 0.65em; color: #64748b;">
+                        Thuyết trình bởi: <strong>Nhóm CDO-03</strong>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Slide 2: The Problem -->
+            <section>
+                <h2>Cơn ác mộng của CFO</h2>
+                <div class="grid-2">
+                    <div class="card" style="text-align: left; font-size: 0.55em; line-height: 1.4;">
+                        <h4 style="color: var(--primary); margin-bottom: 8px; font-size: 1.2em;">Bối cảnh Doanh nghiệp
+                        </h4>
+                        <ul>
+                            <li>80 lập trình viên chia làm 12 Squads.</li>
+                            <li>Mô hình AWS Multi-account (AWS Organizations).</li>
+                            <li>Bộ phận tài chính chỉ có báo cáo chi phí hàng tuần.</li>
+                            <li class="text-accent" style="margin-top: 10px; font-weight: 700; list-style-type: none;">
+                                ⚠️ Sự cố: Spike chi phí 2.3x (từ $180k lên $420k/tháng). Thất thoát $7,000 do quên tắt
+                                cụm máy chủ huấn luyện AI trên Dev suốt 18 ngày.
+                            </li>
+                        </ul>
+                    </div>
+                    <div class="card" style="display: flex; flex-direction: column; justify-content: center;">
+                        <div class="metric-label" style="font-size: 0.7em;">Thất thoát chi phí</div>
+                        <div class="metric-value text-accent" style="font-size: 1.8em;">$7,200</div>
+                        <div class="metric-label" style="font-size: 0.7em; margin-top: 8px;">AWS Bill Spike</div>
+                        <div class="metric-value" style="font-size: 1.8em; margin-bottom: 0;">2.3x</div>
+                    </div>
+                </div>
+            </section>
+
+
+
+            <!-- Slide 4: Quyết định Thiết kế Kiến trúc -->
+            <section>
+                <h2>Quyết định Thiết kế Kiến trúc</h2>
+                <div class="grid-2">
+                    <div class="card" style="text-align: left; font-size: 0.55em; line-height: 1.4;">
+                        <h4 style="color: var(--primary); margin-bottom: 8px; font-size: 1.15em;">ECS Fargate thay vì
+                            Lambda (AI Engine)</h4>
+                        <ul>
+                            <li><strong>Không bị giới hạn Timeout:</strong> AI Engine phân tích tập dữ liệu hóa đơn CUR
+                                lớn, vượt quá giới hạn 15 phút của Lambda.</li>
+                            <li><strong>Thư viện ML nặng:</strong> Các thư viện học máy (Prophet, scikit-learn, v.v.) và
+                                bộ nhớ đệm vượt quá giới hạn tài nguyên của Lambda.</li>
+                            <li><strong>Tối ưu chi phí rỗng:</strong> Auto-Scaling theo lịch nâng lên 1 task lúc 01:55
+                                UTC và hạ về 0 lúc 03:20 UTC (chỉ tốn ~$2.77/tháng).</li>
+                        </ul>
+                    </div>
+                    <div class="card" style="text-align: left; font-size: 0.55em; line-height: 1.4;">
+                        <h4 style="color: var(--secondary); margin-bottom: 8px; font-size: 1.15em;">Lambda Orchestrator
+                            thay vì Step Functions</h4>
+                        <ul>
+                            <li><strong>Tiết kiệm chi phí:</strong> Step Functions tính phí theo lượt chuyển trạng thái
+                                (State Transition), chi phí tăng rất nhanh ở quy mô đa thuê. Lambda có 1 triệu request
+                                Free Tier mỗi tháng.</li>
+                            <li><strong>Phát triển linh hoạt:</strong> Code trực tiếp logic điều phối bằng
+                                Python/Node.js đơn giản và mềm dẻo hơn so với cấu hình ASL JSON/YAML phức tạp của Step
+                                Functions.</li>
+                        </ul>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Slide 5: Zero-NAT Challenges -->
+            <section>
+                <h2>Tối ưu Chi phí Mạng & Bảo mật - Thử thách</h2>
+                <div class="card"
+                    style="text-align: left; font-size: 0.6em; line-height: 1.5; max-width: 800px; margin: 0 auto;">
+                    <h4 style="color: var(--accent); margin-bottom: 12px; font-size: 1.25em;">Thử thách chi phí NAT
+                        Gateway</h4>
+                    <ul>
+                        <li><strong>Bảo mật dữ liệu CUR:</strong> Đặt toàn bộ Compute Layer (ECS Fargate, Lambda
+                            Orchestrator) vào Private Subnets để bảo vệ tuyệt đối thông tin tài chính nhạy cảm.</li>
+                        <li><strong>Rào cản chi phí cố định:</strong> Duy trì NAT Gateway tiêu tốn cố định tối thiểu
+                            <strong>$32.85/tháng</strong> per AZ, gây lãng phí lớn khi hệ thống chạy ở quy mô nhỏ hoặc
+                            Sandbox.
+                        </li>
+                    </ul>
+                </div>
+            </section>
+
+            <!-- Slide 6: Zero-NAT Solutions -->
+            <section>
+                <h2>Tối ưu Chi phí Mạng & Bảo mật - Giải pháp</h2>
+                <div class="card"
+                    style="text-align: left; font-size: 0.6em; line-height: 1.5; max-width: 800px; margin: 0 auto;">
+                    <h4 style="color: var(--secondary); margin-bottom: 12px; font-size: 1.25em;">Giải pháp kiến trúc
+                        không NAT</h4>
+                    <ul>
+                        <li><strong>Giải pháp VPC Endpoints:</strong> Sử dụng 8 Interface VPC Endpoints (cho Athena,
+                            SQS, DynamoDB) giúp giao tiếp nội bộ an toàn và bảo mật với chi phí tối thiểu.</li>
+                        <li><strong>Non-VPC Lambda Egress:</strong> Đưa Alert Processor Lambda ra ngoài VPC để gọi Slack
+                            Webhook API qua internet công cộng của AWS hoàn toàn miễn phí (không mất phí NAT).</li>
+                        <li><strong>Hiệu quả kinh tế:</strong> Tiết kiệm 100% chi phí NAT Gateway cố định mà vẫn đảm bảo
+                            an toàn tuyệt đối cho luồng dữ liệu CUR nội bộ.</li>
+                    </ul>
+                </div>
+            </section>
+
+            <!-- Slide 7: Cloud Map & Direct Routing -->
+            <section>
+                <h2>Định tuyến nội bộ qua AWS Cloud Map</h2>
+                <div class="card"
+                    style="text-align: left; font-size: 0.6em; line-height: 1.5; max-width: 800px; margin: 0 auto;">
+                    <h4 style="color: var(--primary); margin-bottom: 12px; font-size: 1.25em;">Ưu điểm của AWS Cloud Map
+                    </h4>
+                    <ul>
+                        <li>Phân giải DNS nội bộ cho các Fargate Task trong mạng Private Subnet.</li>
+                        <li>Tên miền riêng tư: <code
+                                style="color: var(--secondary);">ai-engine.cdo-03.tf-2.internal:8080</code></li>
+                        <li><strong>Không dùng ALB:</strong> Cắt giảm hoàn toàn phí cố định ~$20.00/tháng của ALB.</li>
+                        <li>Hạn chế blast-radius: Chỉ cho phép lưu lượng truy cập từ Lambda Orchestrator Security Group.
+                        </li>
+                    </ul>
+                </div>
+            </section>
+            <!-- Slide 3: Sơ đồ Kiến trúc Hệ thống V3 -->
+            <section>
+                <h2>Sơ đồ Kiến trúc Hệ thống</h2>
+                <div style="display: flex; justify-content: center; align-items: center; height: 520px;">
+                    <img src="architecture/Architect_V3_page-0001.jpg" alt="Architect V3"
+                        style="max-height: 100%; max-width: 100%; border: 1px solid rgba(255,255,255,0.1); border-radius: 12px; box-shadow: 0 10px 30px rgba(0,0,0,0.5);">
+                </div>
+            </section>
+
+            <!-- Slide 8: Slack ChatOps & Safe Containment -->
+            <section>
+                <h2>ChatOps & Quy trình Phản ứng An toàn</h2>
+                <div class="grid-2">
+                    <!-- Slack Message Mockup Card -->
+                    <div class="card"
+                        style="font-size: 0.5em; text-align: left; background: #1e1e2e; border: 1px solid #313244; font-family: sans-serif; display: flex; flex-direction: column; gap: 8px;">
+                        <div style="display: flex; align-items: center; gap: 6px;">
+                            <span style="font-size: 1.2em;">💬</span>
+                            <strong style="color: #cdd6f4;">Slack ChatOps Alert</strong>
+                            <span style="font-size: 0.8em; color: #a6adc8; margin-left: auto;">finops-watch</span>
+                        </div>
+                        <div style="border-left: 3px solid var(--accent); padding-left: 8px; margin: 4px 0;">
+                            <div style="color: #f38ba8; font-weight: bold; font-size: 1.1em;">⚠️ PHÁT HIỆN LÃNG PHÍ CHI
+                                PHÍ</div>
+                            <div style="color: #cdd6f4; margin-top: 4px;">
+                                <strong>Tài nguyên:</strong> EC2 Instance <code>i-0abc12345</code> (Env: Dev)<br>
+                                <strong>Lý do:</strong> Nhàn rỗi (CPU &lt; 2%) suốt 18 ngày qua.<br>
+                                <strong>Lãng phí:</strong> <strong>$180/ngày</strong> (Ước tính $5,400/tháng).
+                            </div>
+                        </div>
+                        <div style="display: flex; gap: 8px; margin-top: 4px;">
+                            <button
+                                style="background: var(--accent); color: white; border: none; padding: 4px 10px; border-radius: 4px; font-weight: bold; font-size: 0.95em; cursor: pointer;">Approve
+                                (Stop Resource)</button>
+                            <button
+                                style="background: #313244; color: #cdd6f4; border: 1px solid #45475a; padding: 4px 10px; border-radius: 4px; font-size: 0.95em; cursor: pointer;">Ignore
+                                / Rollback</button>
+                        </div>
+                    </div>
+
+                    <!-- Flow description card -->
+                    <div class="card" style="text-align: left; font-size: 0.52em; line-height: 1.4;">
+                        <h4 style="color: var(--primary); margin-bottom: 8px;">Kiểm soát can thiệp tự động an toàn</h4>
+                        <ul>
+                            <li><strong>Phê duyệt qua Slack:</strong> Tương tác trực tiếp qua Slack Block Kit, giúp giảm
+                                thời gian phản hồi (RTO) từ hàng giờ xuống &lt; 5 phút.</li>
+                            <li><strong>Chống giả mạo (Security):</strong> Xác thực chữ ký số Slack Signature
+                                Verification tại API Gateway trước khi thực thi.</li>
+                            <li><strong>Không phá hủy tài nguyên:</strong> Chỉ sử dụng lệnh <code>Stop</code> tài nguyên
+                                nhàn rỗi (EC2/Fargate), không bao giờ dùng <code>Terminate</code> (xóa bỏ).</li>
+                            <li><strong>Không đụng đến dữ liệu:</strong> Không can thiệp hoặc sửa đổi Database
+                                (RDS/DynamoDB) và S3.</li>
+                            <li><strong>Khả năng Hoàn tác (Rollback):</strong> Cho phép hoàn tác nhanh chóng để khôi
+                                phục trạng thái ban đầu của tài nguyên từ DynamoDB cache.</li>
+                        </ul>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Slide 9: Cost Analysis & Savings -->
+            <section>
+                <h2>Mô hình Chi phí & Khả năng tối ưu</h2>
+                <div class="card" style="margin-bottom: 8px; padding: 8px 12px;">
+                    <table style="font-size: 0.5em;">
+                        <thead>
+                            <tr>
+                                <th>Dịch vụ AWS</th>
+                                <th>Vai trò trong hệ thống</th>
+                                <th>Chi phí cố định / tháng</th>
+                                <th>Chi phí per tenant / tháng</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr>
+                                <td>ECS Fargate (Scheduled)</td>
+                                <td>Compute chạy batch 1.5h/ngày</td>
+                                <td>$2.77</td>
+                                <td>$0.05</td>
+                            </tr>
+                            <tr>
+                                <td>Amazon QuickSight</td>
+                                <td>Dashboard báo cáo Finance</td>
+                                <td>$20.00</td>
+                                <td>$0.40</td>
+                            </tr>
+                            <tr>
+                                <td>S3, DynamoDB, SQS, API GW</td>
+                                <td>Lưu trữ, kiểm toán & định tuyến alert</td>
+                                <td>~$1.00</td>
+                                <td>$0.02</td>
+                            </tr>
+                            <tr style="font-weight: 700; background: rgba(0, 245, 244, 0.05);">
+                                <td>Tổng cộng (50 tenants)</td>
+                                <td>Toàn bộ hệ thống FinOps Watch</td>
+                                <td>$138.97</td>
+                                <td><span class="text-glow">$2.78</span> / tenant</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+
+            <!-- Slide 11: Conclusion & Q&A -->
+            <section>
+                <h2 class="text-glow" style="font-size: 2.0em; margin-top: 100px;">Xin cảm ơn đã lắng nghe</h2>
+            </section>
+
+        </div>
+    </div>
+
+    <script src="https://cdn.jsdelivr.net/npm/reveal.js@4/dist/reveal.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/reveal.js@4/plugin/highlight/highlight.js"></script>
+    <script>
+        Reveal.initialize({
+            width: 1100,
+            height: 700,
+            margin: 0.05,
+            minScale: 0.2,
+            maxScale: 2.0,
+            controls: true,
+            progress: true,
+            slideNumber: 'c/t',
+            hash: true,
+            center: true,
+            transition: 'none', /* Instant transition to eliminate lag */
+            plugins: [RevealHighlight]
+        });
+    </script>
+</body>
+
+</html>
